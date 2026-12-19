@@ -31,8 +31,14 @@ def test_forward_and_stop_gradient():
     assert all(p.grad is None for p in model.target_encoder.parameters())
 
 
+def _runtime_bin() -> Path:
+    root = Path(__file__).resolve().parents[1] / "c_runtime"
+    exe = root / "jepa_runtime.exe"
+    return exe if exe.exists() else (root / "jepa_runtime")
+
+
 def test_c11_megh_runtime_matches_pytorch(tmp_path: Path):
-    exe = Path(__file__).resolve().parents[1] / "c_runtime" / "jepa_runtime.exe"
+    exe = _runtime_bin()
     if not exe.exists():
         return
 
@@ -63,7 +69,7 @@ def test_c11_megh_runtime_matches_pytorch(tmp_path: Path):
 def test_c11_jsonl_scoring(tmp_path: Path):
     import json
 
-    exe = Path(__file__).resolve().parents[1] / "c_runtime" / "jepa_runtime.exe"
+    exe = _runtime_bin()
     if not exe.exists():
         return
 
@@ -109,7 +115,7 @@ def test_real_telemetry_dataset_and_http_daemon(tmp_path: Path):
     assert len(ds) >= 2
     assert ds[0][0].shape == (128, 6)
 
-    exe = Path(__file__).resolve().parents[1] / "c_runtime" / "jepa_runtime.exe"
+    exe = _runtime_bin()
     if not exe.exists():
         return
 
