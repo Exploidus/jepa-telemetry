@@ -591,6 +591,7 @@ static int run_http_daemon(MeghArena *model_arena, MeghArena *arena, const JepaM
     return 0;
 }
 
+#ifndef JEPA_NO_MAIN
 int main(int argc, char **argv) {
     const char *model_path = "artifacts/telemetry.jepa";
     const char *verify_path = NULL;
@@ -706,3 +707,4 @@ int main(int argc, char **argv) {
     megh_arena_destroy(model_arena);
     return 0;
 }
+#endif /* JEPA_NO_MAIN */

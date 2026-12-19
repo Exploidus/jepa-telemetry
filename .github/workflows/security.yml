@@ -1,0 +1,42 @@
+name: Security & SBOM
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz-and-sanitizers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang and libFuzzer runtime
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Build ASan+UBSan C11 runtime and run libFuzzer
+        run: |
+          clang -O1 -g -fsanitize=fuzzer,address,undefined -std=c11 -Ic_runtime c_runtime/fuzz_jepa.c -lm -lpthread -o /tmp/fuzz_jepa
+          /tmp/fuzz_jepa -max_total_time=15 -max_len=4096
+
+  sbom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: jepa-telemetry.cdx.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jepa-telemetry-sbom
+          path: jepa-telemetry.cdx.json
