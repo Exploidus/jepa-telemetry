@@ -4,13 +4,36 @@
 [![Security & SBOM](https://github.com/Exploidus/jepa-telemetry/actions/workflows/security.yml/badge.svg)](https://github.com/Exploidus/jepa-telemetry/actions/workflows/security.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-**Production-ready** telemetry anomaly detector using a Joint-Embedding Predictive Architecture (JEPA). Trains in PyTorch on CUDA, exports flat float32 weights (`.jepa`), and runs inference in C11 on top of [`megh.h`](c_runtime/megh.h).
+**Research prototype.** Telemetry anomaly detection with a Joint-Embedding Predictive Architecture
+(JEPA). Training is in PyTorch, weights are exported as flat float32 (`.jepa`), and inference runs in C11
+on top of [`megh.h`](c_runtime/megh.h).
+
+## Status and limitations
+
+What has been done:
+
+- Tested on Linux (WSL2 and Ubuntu CI); the test-suite also runs against an ASan + UBSan build of the C runtime.
+- C11 scores match PyTorch to 1e-4 on exported (random-init and trained) models.
+- The `.jepa` loader, JSONL parser, HTTP parser and header scanner are fuzzed with libFuzzer
+  (`make fuzz`); the loader rejects any file whose size does not match its header.
+
+What has **not** been done:
+
+- No evaluation on real production telemetry or a public benchmark (e.g. SMD, SMAP/MSL). All
+  detection numbers below are on the built-in synthetic generator.
+- No load/soak testing. The daemon is single-threaded, has no authentication or TLS, and is meant
+  for loopback or a reverse proxy (see [SECURITY.md](SECURITY.md)).
+- No comparison against published anomaly-detection models (e.g. TranAD, Anomaly Transformer).
+- Not validated on Windows/macOS beyond compilation guards.
 
 ## Build and test
 
 ```sh
 pip install -e ".[dev]"
-make test
+make test          # builds the C runtime, runs pytest
+make asan          # ASan+UBSan build; run the suite against it:
+JEPA_RUNTIME_BIN=$PWD/c_runtime/jepa_runtime_asan python -m pytest -q
+make fuzz          # 30 s libFuzzer run (needs clang with compiler-rt)
 ```
 
 ## Usage
@@ -18,43 +41,71 @@ make test
 Train on synthetic data and export weights:
 
 ```sh
-python -m jepa_telemetry.train --epochs 16 --device cuda --export artifacts/telemetry.jepa
+python -m jepa_telemetry.train --epochs 16 --device cuda --seed 0 --export artifacts/telemetry.jepa
 ```
 
 Collect host metrics, retrain on real data, or stream to the C11 daemon:
 
 ```sh
-python -m jepa_telemetry.collect --ticks 256 --interval 0.05 --output artifacts/host_telemetry.jsonl
-python -m jepa_telemetry.train --data artifacts/host_telemetry.jsonl --epochs 16 --device cuda --export artifacts/telemetry.jepa
+pip install -e ".[collect]"   # psutil; on Linux /proc is used if psutil is absent
+python -m jepa_telemetry.collect --ticks 2000 --interval 0.5 --output artifacts/host_telemetry.jsonl
+python -m jepa_telemetry.train --data artifacts/host_telemetry.jsonl --epochs 16 --export artifacts/telemetry.jepa
 
 ./c_runtime/jepa_runtime --model artifacts/telemetry.jepa --serve 127.0.0.1:8080
 python -m jepa_telemetry.collect --ticks 200 --interval 0.1 --daemon-url http://127.0.0.1:8080/score
 ```
 
-Score a JSONL file offline (`{"window": [[...]]}` or `{"values": [...]}`):
+Collector channels: `cpu_util`, `mem_util`, `disk_iops` and `net_rx_mbps` are computed from counter
+deltas and divided by `--iops-max` / `--net-max-mbps`. `p99_latency_ms` and `error_rate` are measured only
+with `--probe-url` (rolling HTTP probe); otherwise they are constant 0.0 and the collector warns.
+Use the same ceilings for training and serving.
+
+Score a JSONL file offline (`{"window": [[...]]}` or `{"values": [...]}`); non-finite or overflowing
+values are rejected, not scored:
 
 ```sh
 ./c_runtime/jepa_runtime --model artifacts/telemetry.jepa --score-jsonl telemetry.jsonl
 ```
 
-Endpoints in `--serve` mode: `GET /health`, `GET /metrics` (Prometheus), `POST /score`.
+Endpoints in `--serve` mode: `GET /health`, `GET /metrics` (Prometheus, includes `jepa_rejected_total`),
+`POST /score`. Responses: `400` malformed/non-finite input, `413` body too large, `422` non-finite score,
+`408` slow client, `501` chunked bodies. Options: `--io-timeout-ms` (default 2000).
 
-## Fuzzing & SBOM
+## Evaluation protocol
 
-- **Fuzzing (`libFuzzer` + ASan/UBSan)**: `c_runtime/fuzz_jepa.c` fuzzes `parse_jsonl_window` and `megh_http_parse_request` in CI.
-  ```sh
-  clang -O1 -g -fsanitize=fuzzer,address,undefined -std=c11 -Ic_runtime c_runtime/fuzz_jepa.c -lm -lpthread -o /tmp/fuzz_jepa
-  /tmp/fuzz_jepa -max_total_time=15
-  ```
-- **SBOM**: CycloneDX SBOM (`jepa-telemetry.cdx.json`) is generated and published on every CI run via `anchore/sbom-action`.
-- **Security**: See [SECURITY.md](SECURITY.md).
+All splits are disjoint, and the alert threshold is **not** derived from the test set:
 
-## Numbers
+- Synthetic: train on normal windows, calibrate the threshold (95th percentile) on a separate
+  normal-only set, report metrics on a third set with 25 % injected anomalies.
+- `--data`: chronological train / calibration / test blocks with a purge gap so overlapping windows never
+  straddle a boundary. Anomalous windows are excluded from training and calibration. Without `anomaly`
+  labels only the false-alarm rate is reported (ROC-AUC/F1 are NaN).
 
-Measured on RTX 3060 / x86_64 (`clang -O3 -march=native -ffast-math`):
+Scoring looks at the last 32 time steps (4 patches) of a window.
 
-- Synthetic eval (16 epochs): `ROC-AUC = 0.9983`, `F1 = 0.9284`
-- C11 `megh` (`batch=1`): `1282.9 us/call` (`779.5 windows/s`)
-- PyTorch CPU (`batch=1`): `1582.3 us/call` (`632.0 windows/s`)
-- PyTorch CUDA (`batch=1`): `1797.7 us/call` (`556.3 windows/s`)
-- PyTorch CUDA (`batch=64`): `1943.6 us/call` (`32928.1 windows/s`)
+## Results (synthetic data only)
+
+16 epochs, seed 0, CPU, `python -m jepa_telemetry.train --epochs 16 --device cpu --seed 0`:
+
+| Detector | ROC-AUC |
+|---|---|
+| JEPA (this repo) | 0.9996 (PR-AUC 0.9987, F1 0.9656, FPR 0.023 at the calibrated threshold) |
+| Per-channel z-score | 1.0000 |
+| VAR(1) residual | 1.0000 |
+
+The synthetic anomalies are large level shifts, so simple baselines are already perfect: **this
+benchmark is saturated and cannot rank detectors.** It only shows the pipeline works end to end. A
+meaningful comparison needs real or public data with subtler anomalies.
+
+## Latency
+
+Single-thread, batch 1, one-window scoring on Windows 10 (6-thread AMD64 + NVIDIA GeForce RTX 3060, `torch 2.6.0+cu124`, 200–500 calls each):
+
+| Runtime | mean | p50 | p99 | throughput |
+|---|---|---|---|---|
+| C11 `megh` (`-O3 -march=native -ffast-math`) | 1188.3 µs | 1159.4 µs | 1566.9 µs | 841.5 windows/s |
+| PyTorch CPU | 1714.7 µs | 1760.7 µs | 2349.1 µs | 583.2 windows/s |
+| PyTorch CUDA (batch 1) | 1871.0 µs | 1842.9 µs | 2133.2 µs | 534.5 windows/s |
+| PyTorch CUDA (batch 64) | 2361.0 µs | 2173.2 µs | 3597.9 µs | 27,107.7 windows/s |
+
+In WSL2 (`Linux 6.18.40.1-WSL2`), 8 concurrent threads firing 200 `POST /score` requests against the C11 HTTP daemon completed 200/200 in 0.27 s (747.8 req/s). On 1-vCPU hosts without SIMD headroom, PyTorch MKL (1583 µs) can match or beat the scalar C11 loop (1621 µs); its main value is a small dependency-free binary. Reproduce on your hardware with `make bench`.

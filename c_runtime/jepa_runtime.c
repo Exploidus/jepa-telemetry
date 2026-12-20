@@ -29,6 +29,46 @@ static double now_sec(void) {
 }
 #endif
 
+#ifdef JEPA_QUIET
+#define jepa_err(...) ((void)0)
+#else
+#define jepa_err(...) fprintf(stderr, __VA_ARGS__)
+#endif
+
+/* ------------------------------------------------------------------------ */
+/* Limits. Anything outside these is rejected before memory is allocated.   */
+/* ------------------------------------------------------------------------ */
+#define JEPA_HORIZON 4u /* trailing patches scored (matches the Python default) */
+#define JEPA_MAX_SEQ_LEN 4096u
+#define JEPA_MAX_CHANNELS 256u
+#define JEPA_MAX_DIM 1024u
+#define JEPA_MAX_LAYERS 32u
+#define JEPA_MAX_HEADS 64u
+#define JEPA_HEADER_BYTES 44u /* 8 magic + 8*u32 + f32 threshold */
+#define JEPA_LINE_CAP (256u * 1024u)
+#define JEPA_RX_CAP (256u * 1024u)
+#define JEPA_DEFAULT_IO_TIMEOUT_MS 2000
+#define JEPA_REQ_DEADLINE_S 5.0
+#define JEPA_MAX_ITERS 10000000
+
+/*
+ * isfinite()/isnan() are folded to constants under -ffast-math (finite-math-only),
+ * so finiteness is checked on the IEEE-754 bit pattern instead.
+ */
+static int f32_is_finite(float x) {
+    volatile float vx = x;
+    uint32_t u;
+    memcpy(&u, (const void *)&vx, sizeof u);
+    return (u & 0x7f800000u) != 0x7f800000u;
+}
+
+static int f64_is_finite(double x) {
+    volatile double vx = x;
+    uint64_t u;
+    memcpy(&u, (const void *)&vx, sizeof u);
+    return (u & 0x7ff0000000000000ull) != 0x7ff0000000000000ull;
+}
+
 typedef struct {
     uint32_t seq_len;
     uint32_t patch_size;
@@ -91,6 +131,41 @@ typedef struct {
     Linear pred_out;
 } JepaModel;
 
+/* ------------------------------------------------------------------------ */
+/* .jepa loader: validate the header, then require the exact file size.     */
+/* ------------------------------------------------------------------------ */
+static uint64_t n_linear(uint64_t out, uint64_t in) { return out * in + out; }
+static uint64_t n_ln(uint64_t d) { return 2 * d; }
+
+static uint64_t n_encoder(uint64_t layers, uint64_t d) {
+    uint64_t per_layer = n_ln(d) + 3 * d * d + 3 * d + n_linear(d, d) + n_ln(d) +
+                         n_linear(4 * d, d) + n_linear(d, 4 * d);
+    return layers * per_layer + n_ln(d);
+}
+
+static uint64_t jepa_expected_floats(const JepaHeader *h) {
+    uint64_t P = (uint64_t)h->patch_size * h->num_channels;
+    uint64_t D = h->d_model, DP = h->predictor_dim, N = h->num_patches;
+    uint64_t branch = n_linear(D, P) + n_ln(D) + N * D + n_encoder(h->encoder_layers, D);
+    return 2 * branch + n_linear(DP, D) + DP + N * DP +
+           n_encoder(h->predictor_layers, DP) + n_linear(D, DP);
+}
+
+static int jepa_header_valid(const JepaHeader *h) {
+    if (h->seq_len == 0 || h->seq_len > JEPA_MAX_SEQ_LEN) return 0;
+    if (h->patch_size == 0 || h->patch_size > h->seq_len || h->seq_len % h->patch_size != 0) return 0;
+    if (h->num_channels == 0 || h->num_channels > JEPA_MAX_CHANNELS) return 0;
+    if (h->d_model == 0 || h->d_model > JEPA_MAX_DIM) return 0;
+    if (h->predictor_dim == 0 || h->predictor_dim > JEPA_MAX_DIM) return 0;
+    if (h->n_heads == 0 || h->n_heads > JEPA_MAX_HEADS) return 0;
+    if (h->d_model % h->n_heads != 0 || h->predictor_dim % h->n_heads != 0) return 0;
+    if (h->encoder_layers == 0 || h->encoder_layers > JEPA_MAX_LAYERS) return 0;
+    if (h->predictor_layers == 0 || h->predictor_layers > JEPA_MAX_LAYERS) return 0;
+    if (h->num_patches <= JEPA_HORIZON) return 0; /* need >=1 context patch */
+    if (!f32_is_finite(h->threshold) || h->threshold < 0.0f) return 0;
+    return 1;
+}
+
 static float *read_f32(MeghArena *arena, FILE *f, size_t count) {
     float *buf = (float *)megh_arena_alloc(arena, count * sizeof(float));
     if (!buf || fread(buf, sizeof(float), count, f) != count) {
@@ -133,25 +208,32 @@ static int read_encoder(MeghArena *arena, FILE *f, TransformerEncoder *enc, uint
     return read_ln(arena, f, &enc->norm, dim);
 }
 
-static int load_jepa_model(MeghArena *arena, const char *path, JepaModel *m) {
-    FILE *f = fopen(path, "rb");
-    if (!f) {
-        fprintf(stderr, "Failed to open model file: %s\n", path);
+static int load_jepa_model_fp(MeghArena *arena, FILE *f, JepaModel *m) {
+    memset(m, 0, sizeof *m);
+
+    if (fseek(f, 0, SEEK_END) != 0) return 0;
+    long fsz = ftell(f);
+    if (fsz < (long)JEPA_HEADER_BYTES || fseek(f, 0, SEEK_SET) != 0) {
+        jepa_err("Model file too small or unreadable\n");
         return 0;
     }
 
     char magic[8];
     if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "JEPA0001", 8) != 0) {
-        fprintf(stderr, "Invalid JEPA magic header\n");
-        fclose(f);
+        jepa_err("Invalid JEPA magic header\n");
         return 0;
     }
 
     uint32_t meta[8];
-    if (fread(meta, sizeof(uint32_t), 8, f) != 8 || fread(&m->hdr.threshold, sizeof(float), 1, f) != 1) {
-        fclose(f);
+    uint32_t thresh_bits = 0;
+    if (fread(meta, sizeof(uint32_t), 8, f) != 8 || fread(&thresh_bits, sizeof(uint32_t), 1, f) != 1) {
         return 0;
     }
+    if ((thresh_bits & 0x7f800000u) == 0x7f800000u) {
+        jepa_err("Invalid non-finite threshold in model header\n");
+        return 0;
+    }
+    memcpy(&m->hdr.threshold, &thresh_bits, sizeof(float));
 
     m->hdr.seq_len = meta[0];
     m->hdr.patch_size = meta[1];
@@ -161,7 +243,22 @@ static int load_jepa_model(MeghArena *arena, const char *path, JepaModel *m) {
     m->hdr.encoder_layers = meta[5];
     m->hdr.predictor_layers = meta[6];
     m->hdr.predictor_dim = meta[7];
+    if (m->hdr.patch_size == 0) {
+        jepa_err("Invalid model header (patch_size=0)\n");
+        return 0;
+    }
     m->hdr.num_patches = m->hdr.seq_len / m->hdr.patch_size;
+
+    if (!jepa_header_valid(&m->hdr)) {
+        jepa_err("Invalid or unsupported model header\n");
+        return 0;
+    }
+
+    uint64_t expected = (uint64_t)JEPA_HEADER_BYTES + 4ull * jepa_expected_floats(&m->hdr);
+    if ((uint64_t)fsz != expected) {
+        jepa_err("Model file is %ld bytes but its header implies %llu\n", fsz, (unsigned long long)expected);
+        return 0;
+    }
 
     uint32_t P = m->hdr.patch_size * m->hdr.num_channels;
     uint32_t D = m->hdr.d_model;
@@ -187,11 +284,23 @@ static int load_jepa_model(MeghArena *arena, const char *path, JepaModel *m) {
     ok &= (m->mask_token != NULL && m->pred_pos != NULL);
     ok &= read_encoder(arena, f, &m->pred_enc, m->hdr.predictor_layers, DP);
     ok &= read_linear(arena, f, &m->pred_out, D, DP);
+    return ok;
+}
 
+static int load_jepa_model(MeghArena *arena, const char *path, JepaModel *m) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        jepa_err("Failed to open model file: %s\n", path);
+        return 0;
+    }
+    int ok = load_jepa_model_fp(arena, f, m);
     fclose(f);
     return ok;
 }
 
+/* ------------------------------------------------------------------------ */
+/* Inference                                                                */
+/* ------------------------------------------------------------------------ */
 static void linear_fwd(const float * restrict x, const Linear * restrict l, uint32_t seq, float * restrict out) {
     uint32_t in_d = l->in_dim;
     uint32_t out_d = l->out_dim;
@@ -236,7 +345,7 @@ static inline float gelu_exact(float x) {
     return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
 }
 
-static void encoder_fwd(
+static int encoder_fwd(
     MeghArena *scratch,
     const TransformerEncoder *enc,
     uint32_t n_heads,
@@ -253,6 +362,7 @@ static void encoder_fwd(
     float *proj = (float *)megh_arena_alloc(scratch, (size_t)seq * dim * sizeof(float));
     float *ffn_h = (float *)megh_arena_alloc(scratch, (size_t)seq * 4 * dim * sizeof(float));
     float *scores = (float *)megh_arena_alloc(scratch, (size_t)seq * sizeof(float));
+    if (!normed || !qkv || !attn_ctx || !proj || !ffn_h || !scores) return 0;
 
     for (uint32_t l = 0; l < enc->n_layers; l++) {
         const EncoderBlock *b = &enc->blocks[l];
@@ -315,66 +425,93 @@ static void encoder_fwd(
 
     layernorm_fwd(x_inout, enc->norm.w, enc->norm.b, seq, dim, normed);
     memcpy(x_inout, normed, (size_t)seq * dim * sizeof(float));
+    return 1;
 }
 
-static float score_window(
+static int score_window_inner(
     MeghArena *arena,
     const JepaModel *m,
     const float *window,
-    uint32_t horizon_patches
+    uint32_t horizon_patches,
+    float *out_score
 ) {
     uint32_t N = m->hdr.num_patches;
     uint32_t split = N - horizon_patches;
     uint32_t D = m->hdr.d_model;
     uint32_t DP = m->hdr.predictor_dim;
 
-    float score = 0.0f;
-    MEGH_SCRATCH_SCOPE(arena) {
-        /* 1. Context encoder on [0..split) */
-        float *ctx_tok = (float *)megh_arena_alloc(arena, (size_t)split * D * sizeof(float));
-        float *ctx_norm = (float *)megh_arena_alloc(arena, (size_t)split * D * sizeof(float));
-        linear_fwd(window, &m->ctx_tok_proj, split, ctx_tok);
-        layernorm_fwd(ctx_tok, m->ctx_tok_norm.w, m->ctx_tok_norm.b, split, D, ctx_norm);
-        for (uint32_t i = 0; i < split * D; i++) ctx_norm[i] += m->ctx_pos[i];
-        encoder_fwd(arena, &m->ctx_enc, m->hdr.n_heads, split, D, ctx_norm);
+    /* 1. Context encoder on [0..split) */
+    float *ctx_tok = (float *)megh_arena_alloc(arena, (size_t)split * D * sizeof(float));
+    float *ctx_norm = (float *)megh_arena_alloc(arena, (size_t)split * D * sizeof(float));
+    if (!ctx_tok || !ctx_norm) return 0;
+    linear_fwd(window, &m->ctx_tok_proj, split, ctx_tok);
+    layernorm_fwd(ctx_tok, m->ctx_tok_norm.w, m->ctx_tok_norm.b, split, D, ctx_norm);
+    for (uint32_t i = 0; i < split * D; i++) ctx_norm[i] += m->ctx_pos[i];
+    if (!encoder_fwd(arena, &m->ctx_enc, m->hdr.n_heads, split, D, ctx_norm)) return 0;
 
-        /* 2. Target EMA encoder on all N patches, take [split..N) */
-        float *tgt_tok = (float *)megh_arena_alloc(arena, (size_t)N * D * sizeof(float));
-        float *tgt_all = (float *)megh_arena_alloc(arena, (size_t)N * D * sizeof(float));
-        linear_fwd(window, &m->tgt_tok_proj, N, tgt_tok);
-        layernorm_fwd(tgt_tok, m->tgt_tok_norm.w, m->tgt_tok_norm.b, N, D, tgt_all);
-        for (uint32_t i = 0; i < N * D; i++) tgt_all[i] += m->tgt_pos[i];
-        encoder_fwd(arena, &m->tgt_enc, m->hdr.n_heads, N, D, tgt_all);
+    /* 2. Target EMA encoder on all N patches, take [split..N) */
+    float *tgt_tok = (float *)megh_arena_alloc(arena, (size_t)N * D * sizeof(float));
+    float *tgt_all = (float *)megh_arena_alloc(arena, (size_t)N * D * sizeof(float));
+    float *tgt_lat = (float *)megh_arena_alloc(arena, (size_t)horizon_patches * D * sizeof(float));
+    if (!tgt_tok || !tgt_all || !tgt_lat) return 0;
+    linear_fwd(window, &m->tgt_tok_proj, N, tgt_tok);
+    layernorm_fwd(tgt_tok, m->tgt_tok_norm.w, m->tgt_tok_norm.b, N, D, tgt_all);
+    for (uint32_t i = 0; i < N * D; i++) tgt_all[i] += m->tgt_pos[i];
+    if (!encoder_fwd(arena, &m->tgt_enc, m->hdr.n_heads, N, D, tgt_all)) return 0;
+    layernorm_fwd(tgt_all + split * D, NULL, NULL, horizon_patches, D, tgt_lat);
 
-        float *tgt_lat = (float *)megh_arena_alloc(arena, (size_t)horizon_patches * D * sizeof(float));
-        layernorm_fwd(tgt_all + split * D, NULL, NULL, horizon_patches, D, tgt_lat);
-
-        /* 3. Predictor on [ctx_latents, mask_tokens] */
-        float *pred_seq = (float *)megh_arena_alloc(arena, (size_t)N * DP * sizeof(float));
-        linear_fwd(ctx_norm, &m->pred_in, split, pred_seq);
-        for (uint32_t i = 0; i < split * DP; i++) pred_seq[i] += m->pred_pos[i];
-        for (uint32_t p = 0; p < horizon_patches; p++) {
-            float *dst = pred_seq + (split + p) * DP;
-            const float *pos = m->pred_pos + (split + p) * DP;
-            for (uint32_t d = 0; d < DP; d++) dst[d] = m->mask_token[d] + pos[d];
-        }
-        encoder_fwd(arena, &m->pred_enc, m->hdr.n_heads, N, DP, pred_seq);
-
-        float *pred_raw = (float *)megh_arena_alloc(arena, (size_t)horizon_patches * D * sizeof(float));
-        float *pred_lat = (float *)megh_arena_alloc(arena, (size_t)horizon_patches * D * sizeof(float));
-        linear_fwd(pred_seq + split * DP, &m->pred_out, horizon_patches, pred_raw);
-        layernorm_fwd(pred_raw, NULL, NULL, horizon_patches, D, pred_lat);
-
-        /* 4. Smooth L1 anomaly score */
-        uint32_t count = horizon_patches * D;
-        float sum = 0.0f;
-        for (uint32_t i = 0; i < count; i++) {
-            float diff = fabsf(pred_lat[i] - tgt_lat[i]);
-            sum += (diff < 1.0f) ? (0.5f * diff * diff) : (diff - 0.5f);
-        }
-        score = sum / (float)count;
+    /* 3. Predictor on [ctx_latents, mask_tokens] */
+    float *pred_seq = (float *)megh_arena_alloc(arena, (size_t)N * DP * sizeof(float));
+    float *pred_raw = (float *)megh_arena_alloc(arena, (size_t)horizon_patches * D * sizeof(float));
+    float *pred_lat = (float *)megh_arena_alloc(arena, (size_t)horizon_patches * D * sizeof(float));
+    if (!pred_seq || !pred_raw || !pred_lat) return 0;
+    linear_fwd(ctx_norm, &m->pred_in, split, pred_seq);
+    for (uint32_t i = 0; i < split * DP; i++) pred_seq[i] += m->pred_pos[i];
+    for (uint32_t p = 0; p < horizon_patches; p++) {
+        float *dst = pred_seq + (split + p) * DP;
+        const float *pos = m->pred_pos + (split + p) * DP;
+        for (uint32_t d = 0; d < DP; d++) dst[d] = m->mask_token[d] + pos[d];
     }
-    return score;
+    if (!encoder_fwd(arena, &m->pred_enc, m->hdr.n_heads, N, DP, pred_seq)) return 0;
+
+    linear_fwd(pred_seq + split * DP, &m->pred_out, horizon_patches, pred_raw);
+    layernorm_fwd(pred_raw, NULL, NULL, horizon_patches, D, pred_lat);
+
+    /* 4. Smooth L1 anomaly score */
+    uint32_t count = horizon_patches * D;
+    float sum = 0.0f;
+    for (uint32_t i = 0; i < count; i++) {
+        float diff = fabsf(pred_lat[i] - tgt_lat[i]);
+        sum += (diff < 1.0f) ? (0.5f * diff * diff) : (diff - 0.5f);
+    }
+    *out_score = sum / (float)count;
+    return 1;
+}
+
+/* Returns 1 and writes *out_score on success; 0 on allocation failure or a non-finite score. */
+static int score_window(
+    MeghArena *arena,
+    const JepaModel *m,
+    const float *window,
+    uint32_t horizon_patches,
+    float *out_score
+) {
+    if (horizon_patches == 0 || horizon_patches >= m->hdr.num_patches) return 0;
+    MeghTemp tmp = megh_temp_begin(arena);
+    int ok = score_window_inner(arena, m, window, horizon_patches, out_score);
+    megh_temp_end(tmp);
+    return ok && f32_is_finite(*out_score);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Input parsing                                                            */
+/* ------------------------------------------------------------------------ */
+static int json_num_to_f32(const MeghJsonVal *v, float *out) {
+    if (!v || v->type != MEGH_JSON_NUMBER) return 0;
+    double d = v->as.number;
+    if (!f64_is_finite(d) || d > 3.0e38 || d < -3.0e38) return 0; /* inf/NaN/float overflow */
+    *out = (float)d;
+    return 1;
 }
 
 static int parse_jsonl_window(MeghArena *arena, const char *line, size_t line_len,
@@ -389,8 +526,7 @@ static int parse_jsonl_window(MeghArena *arena, const char *line, size_t line_le
         size_t need = (size_t)seq_len * num_channels;
         if (megh_vec_len(vals->as.arr) != need) return 0;
         for (size_t i = 0; i < need; i++) {
-            if (vals->as.arr[i]->type != MEGH_JSON_NUMBER) return 0;
-            out_win[i] = (float)vals->as.arr[i]->as.number;
+            if (!json_num_to_f32(vals->as.arr[i], &out_win[i])) return 0;
         }
         return 1;
     }
@@ -403,8 +539,7 @@ static int parse_jsonl_window(MeghArena *arena, const char *line, size_t line_le
                 return 0;
             }
             for (uint32_t c = 0; c < num_channels; c++) {
-                if (row->as.arr[c]->type != MEGH_JSON_NUMBER) return 0;
-                out_win[t * num_channels + c] = (float)row->as.arr[c]->as.number;
+                if (!json_num_to_f32(row->as.arr[c], &out_win[t * num_channels + c])) return 0;
             }
         }
         return 1;
@@ -412,12 +547,16 @@ static int parse_jsonl_window(MeghArena *arena, const char *line, size_t line_le
     return 0;
 }
 
+/* ------------------------------------------------------------------------ */
+/* HTTP daemon                                                              */
+/* ------------------------------------------------------------------------ */
 typedef struct {
     const JepaModel *model;
     MeghArena *arena;
     float *win_buf;
     uint64_t requests_total;
     uint64_t anomalies_total;
+    uint64_t rejected_total;
     float last_score;
     double last_latency_us;
 } DaemonState;
@@ -430,12 +569,13 @@ static void handle_health(const MeghHttpReq *req, MeghArena *arena,
     *out_body = megh_str8_fmt(
         arena,
         "{\"status\":\"ok\",\"seq_len\":%u,\"num_channels\":%u,\"threshold\":%.6f,"
-        "\"requests_total\":%llu,\"anomalies_total\":%llu}\n",
+        "\"requests_total\":%llu,\"anomalies_total\":%llu,\"rejected_total\":%llu}\n",
         st->model->hdr.seq_len,
         st->model->hdr.num_channels,
         st->model->hdr.threshold,
         (unsigned long long)st->requests_total,
-        (unsigned long long)st->anomalies_total);
+        (unsigned long long)st->anomalies_total,
+        (unsigned long long)st->rejected_total);
 }
 
 static void handle_metrics(const MeghHttpReq *req, MeghArena *arena,
@@ -447,11 +587,13 @@ static void handle_metrics(const MeghHttpReq *req, MeghArena *arena,
         arena,
         "# TYPE jepa_windows_total counter\njepa_windows_total %llu\n"
         "# TYPE jepa_anomalies_total counter\njepa_anomalies_total %llu\n"
+        "# TYPE jepa_rejected_total counter\njepa_rejected_total %llu\n"
         "# TYPE jepa_last_score gauge\njepa_last_score %.6f\n"
         "# TYPE jepa_threshold gauge\njepa_threshold %.6f\n"
         "# TYPE jepa_last_latency_us gauge\njepa_last_latency_us %.1f\n",
         (unsigned long long)st->requests_total,
         (unsigned long long)st->anomalies_total,
+        (unsigned long long)st->rejected_total,
         st->last_score,
         st->model->hdr.threshold,
         st->last_latency_us);
@@ -462,14 +604,26 @@ static void handle_score(const MeghHttpReq *req, MeghArena *arena,
     DaemonState *st = (DaemonState *)ud;
     if (!parse_jsonl_window(arena, (const char *)req->body.data, req->body.len,
                             st->model->hdr.seq_len, st->model->hdr.num_channels, st->win_buf)) {
+        st->rejected_total++;
         *out_status = MEGH_STR("400 Bad Request");
-        *out_body = MEGH_STR("{\"error\":\"expected JSON with window[128][6] or values[768]\"}\n");
+        *out_body = megh_str8_fmt(
+            arena,
+            "{\"error\":\"expected JSON with finite numbers in window[%u][%u] or values[%u]\"}\n",
+            st->model->hdr.seq_len, st->model->hdr.num_channels,
+            st->model->hdr.seq_len * st->model->hdr.num_channels);
         return;
     }
 
     double t0 = now_sec();
-    float s = score_window(st->arena, st->model, st->win_buf, 4);
+    float s = 0.0f;
+    int ok = score_window(st->arena, st->model, st->win_buf, JEPA_HORIZON, &s);
     double us = (now_sec() - t0) * 1e6;
+    if (!ok) {
+        st->rejected_total++;
+        *out_status = MEGH_STR("422 Unprocessable Entity");
+        *out_body = MEGH_STR("{\"error\":\"score is not finite for this window\"}\n");
+        return;
+    }
     bool is_anom = (s > st->model->hdr.threshold);
 
     st->requests_total++;
@@ -484,23 +638,104 @@ static void handle_score(const MeghHttpReq *req, MeghArena *arena,
         s, st->model->hdr.threshold, is_anom ? "true" : "false", us);
 }
 
-static size_t parse_content_length(const char *hdr_buf, size_t hdr_len) {
-    for (size_t i = 0; i + 15 < hdr_len; i++) {
-        if ((hdr_buf[i] == 'C' || hdr_buf[i] == 'c') &&
-            (hdr_buf[i + 7] == '-' || hdr_buf[i + 7] == '-') &&
-            (hdr_buf[i + 8] == 'L' || hdr_buf[i + 8] == 'l')) {
-            if (strncmp(hdr_buf + i, "Content-Length:", 15) == 0 ||
-                strncmp(hdr_buf + i, "content-length:", 15) == 0) {
-                return (size_t)strtoull(hdr_buf + i + 15, NULL, 10);
-            }
-        }
+typedef struct {
+    int ok;               /* 0 => malformed header block */
+    int has_cl;
+    int has_te;           /* Transfer-Encoding present: unsupported */
+    uint64_t content_length;
+} HttpHdrInfo;
+
+static int ieq_n(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x = (char)(x + 32);
+        if (y >= 'A' && y <= 'Z') y = (char)(y + 32);
+        if (x != y) return 0;
     }
-    return 0;
+    return 1;
 }
 
-static int run_http_daemon(MeghArena *model_arena, MeghArena *arena, const JepaModel *model, const char *bind_addr) {
+/* Header names are case-insensitive (RFC 9110); a duplicate, conflicting Content-Length is rejected. */
+static HttpHdrInfo scan_headers(const char *buf, size_t hdr_len) {
+    HttpHdrInfo r = {1, 0, 0, 0};
+    size_t i = 0;
+    while (i + 1 < hdr_len && !(buf[i] == '\r' && buf[i + 1] == '\n')) i++;
+    i += 2; /* past the request line */
+
+    while (i < hdr_len) {
+        size_t e = i;
+        while (e + 1 < hdr_len && !(buf[e] == '\r' && buf[e + 1] == '\n')) e++;
+        if (e + 1 >= hdr_len) break;
+        size_t line_len = e - i;
+        if (line_len == 0) break; /* blank line: end of headers */
+
+        const char *line = buf + i;
+        if (line_len >= 15 && ieq_n(line, "content-length:", 15)) {
+            size_t p = 15;
+            while (p < line_len && (line[p] == ' ' || line[p] == '\t')) p++;
+            uint64_t v = 0;
+            size_t digits = 0;
+            while (p < line_len && line[p] >= '0' && line[p] <= '9') {
+                v = v * 10 + (uint64_t)(line[p] - '0');
+                if (v > (1ull << 40)) { r.ok = 0; return r; }
+                p++;
+                digits++;
+            }
+            while (p < line_len && (line[p] == ' ' || line[p] == '\t')) p++;
+            if (digits == 0 || p != line_len) { r.ok = 0; return r; }
+            if (r.has_cl && r.content_length != v) { r.ok = 0; return r; }
+            r.has_cl = 1;
+            r.content_length = v;
+        } else if (line_len >= 18 && ieq_n(line, "transfer-encoding:", 18)) {
+            r.has_te = 1;
+        }
+        i = e + 2;
+    }
+    return r;
+}
+
+static void set_sock_timeouts(MeghSock s, int ms) {
+    if (ms <= 0) return;
+#ifdef _WIN32
+    DWORD t = (DWORD)ms;
+    setsockopt((SOCKET)s.fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&t, sizeof t);
+    setsockopt((SOCKET)s.fd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&t, sizeof t);
+#else
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    setsockopt((int)s.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt((int)s.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#endif
+}
+
+static void write_all(MeghSock s, const void *buf, size_t len) {
+    const char *p = (const char *)buf;
+    while (len > 0) {
+        ptrdiff_t n = megh_sock_write(s, p, len);
+        if (n <= 0) return;
+        p += n;
+        len -= (size_t)n;
+    }
+}
+
+static void send_simple(MeghSock s, const char *status, const char *body) {
+    char out[512];
+    int n = snprintf(out, sizeof out,
+                     "HTTP/1.1 %s\r\nContent-Type: text/plain\r\nContent-Length: %zu\r\n"
+                     "Connection: close\r\n\r\n%s",
+                     status, strlen(body), body);
+    if (n > 0 && (size_t)n < sizeof out) write_all(s, out, (size_t)n);
+}
+
+static int is_loopback_host(const char *h) {
+    return strcmp(h, "127.0.0.1") == 0 || strcmp(h, "localhost") == 0 || strcmp(h, "::1") == 0;
+}
+
+static int run_http_daemon(MeghArena *model_arena, MeghArena *arena, const JepaModel *model,
+                           const char *bind_addr, int io_timeout_ms) {
     char host[128] = "127.0.0.1";
-    uint16_t port = 8080;
+    long port_l = 8080;
     const char *colon = strchr(bind_addr, ':');
     if (colon) {
         size_t hlen = (size_t)(colon - bind_addr);
@@ -508,9 +743,20 @@ static int run_http_daemon(MeghArena *model_arena, MeghArena *arena, const JepaM
             memcpy(host, bind_addr, hlen);
             host[hlen] = '\0';
         }
-        port = (uint16_t)atoi(colon + 1);
+        port_l = strtol(colon + 1, NULL, 10);
     } else {
-        port = (uint16_t)atoi(bind_addr);
+        port_l = strtol(bind_addr, NULL, 10);
+    }
+    if (port_l < 1 || port_l > 65535) {
+        fprintf(stderr, "Invalid port in --serve address: %s\n", bind_addr);
+        return 1;
+    }
+    uint16_t port = (uint16_t)port_l;
+
+    if (!is_loopback_host(host)) {
+        fprintf(stderr,
+                "WARNING: binding to %s. The daemon has no authentication or TLS; "
+                "keep it on loopback or behind a reverse proxy.\n", host);
     }
 
     if (!megh_net_init()) {
@@ -532,6 +778,7 @@ static int run_http_daemon(MeghArena *model_arena, MeghArena *arena, const JepaM
         .win_buf = (float *)megh_arena_alloc(model_arena, win_floats * sizeof(float)),
         .requests_total = 0,
         .anomalies_total = 0,
+        .rejected_total = 0,
         .last_score = 0.0f,
         .last_latency_us = 0.0,
     };
@@ -541,7 +788,13 @@ static int run_http_daemon(MeghArena *model_arena, MeghArena *arena, const JepaM
     megh_http_route(router, "GET", "/metrics", handle_metrics, &state);
     megh_http_route(router, "POST", "/score", handle_score, &state);
 
-    char *rx_buf = (char *)megh_arena_alloc(model_arena, 256 * 1024);
+    char *rx_buf = (char *)megh_arena_alloc(model_arena, JEPA_RX_CAP);
+    if (!state.win_buf || !router || !rx_buf) {
+        fprintf(stderr, "Out of memory while starting the daemon\n");
+        megh_sock_close(listener);
+        megh_net_shutdown();
+        return 1;
+    }
     printf("jepa-telemetry C11 daemon listening on http://%s:%u (/health, /metrics, POST /score)\n",
            host, (unsigned)port);
     fflush(stdout);
@@ -549,13 +802,17 @@ static int run_http_daemon(MeghArena *model_arena, MeghArena *arena, const JepaM
     for (;;) {
         MeghSock client = megh_tcp_accept(listener);
         if (client.fd == MEGH_SOCK_INVALID.fd) continue;
+        set_sock_timeouts(client, io_timeout_ms);
 
+        double t_start = now_sec();
         size_t total = 0;
         size_t expected = 0;
         int found_hdr = 0;
-        while (total + 1 < 256 * 1024) {
-            ptrdiff_t n = megh_sock_read(client, rx_buf + total, (256 * 1024 - 1) - total);
-            if (n <= 0) break;
+        int reject = 0;
+        while (total + 1 < JEPA_RX_CAP) {
+            if (now_sec() - t_start > JEPA_REQ_DEADLINE_S) break; /* slow-client deadline */
+            ptrdiff_t n = megh_sock_read(client, rx_buf + total, (JEPA_RX_CAP - 1) - total);
+            if (n <= 0) break; /* closed, error, or SO_RCVTIMEO */
             total += (size_t)n;
             rx_buf[total] = '\0';
             if (!found_hdr) {
@@ -563,32 +820,58 @@ static int run_http_daemon(MeghArena *model_arena, MeghArena *arena, const JepaM
                 if (sep) {
                     found_hdr = 1;
                     size_t hdr_len = (size_t)(sep - rx_buf) + 4;
-                    expected = hdr_len + parse_content_length(rx_buf, hdr_len);
+                    HttpHdrInfo hi = scan_headers(rx_buf, hdr_len);
+                    if (!hi.ok) { reject = 400; break; }
+                    if (hi.has_te) { reject = 501; break; }
+                    if (hi.has_cl && hi.content_length > (uint64_t)(JEPA_RX_CAP - 1 - hdr_len)) {
+                        reject = 413;
+                        break;
+                    }
+                    expected = hdr_len + (hi.has_cl ? (size_t)hi.content_length : 0);
                 }
             }
             if (found_hdr && total >= expected) break;
         }
 
-        if (total > 0) {
+        if (reject == 400) {
+            send_simple(client, "400 Bad Request", "Bad Request\n");
+        } else if (reject == 413) {
+            send_simple(client, "413 Payload Too Large", "Payload Too Large\n");
+        } else if (reject == 501) {
+            send_simple(client, "501 Not Implemented", "Transfer-Encoding is not supported\n");
+        } else if (total > 0 && (!found_hdr || total < expected)) {
+            send_simple(client, "408 Request Timeout", "Request Timeout\n");
+        } else if (total > 0) {
             MEGH_SCRATCH_SCOPE(arena) {
                 MeghHttpReq req;
                 MeghStr8 raw = { (const uint8_t *)rx_buf, total };
                 MeghStr8 resp = MEGH_STR("");
-                if (megh_http_parse_request(arena, raw, &req) &&
-                    megh_http_dispatch(router, &req, arena, &resp)) {
-                    megh_sock_write(client, resp.data, resp.len);
+                if (!megh_http_parse_request(arena, raw, &req)) {
+                    send_simple(client, "400 Bad Request", "Bad Request\n");
+                } else if (megh_http_dispatch(router, &req, arena, &resp)) {
+                    write_all(client, resp.data, resp.len);
                 } else {
-                    const char *not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\nConnection: close\r\n\r\nNot Found\n";
-                    megh_sock_write(client, not_found, strlen(not_found));
+                    send_simple(client, "404 Not Found", "Not Found\n");
                 }
             }
         }
         megh_sock_close(client);
     }
+    /* not reached */
+}
 
-    megh_sock_close(listener);
-    megh_net_shutdown();
-    return 0;
+/* ------------------------------------------------------------------------ */
+/* CLI                                                                      */
+/* ------------------------------------------------------------------------ */
+static int cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static void usage(void) {
+    fprintf(stderr,
+            "usage: jepa_runtime [--model FILE] [--serve HOST:PORT] [--io-timeout-ms N]\n"
+            "                    [--score-jsonl FILE] [--verify WINDOW.bin] [--iters N]\n");
 }
 
 #ifndef JEPA_NO_MAIN
@@ -598,6 +881,7 @@ int main(int argc, char **argv) {
     const char *jsonl_path = NULL;
     const char *serve_addr = NULL;
     int iters = 200;
+    int io_timeout_ms = JEPA_DEFAULT_IO_TIMEOUT_MS;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -610,18 +894,32 @@ int main(int argc, char **argv) {
             serve_addr = argv[++i];
         } else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
             iters = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--io-timeout-ms") == 0 && i + 1 < argc) {
+            io_timeout_ms = atoi(argv[++i]);
+        } else {
+            fprintf(stderr, "unknown or incomplete argument: %s\n", argv[i]);
+            usage();
+            return 2;
         }
+    }
+    if (iters < 1 || iters > JEPA_MAX_ITERS) {
+        fprintf(stderr, "--iters must be in [1, %d]\n", JEPA_MAX_ITERS);
+        return 2;
     }
 
     MeghArena *model_arena = megh_arena_create(8 * 1024 * 1024);
     MeghArena *arena = megh_arena_create(4 * 1024 * 1024);
+    if (!model_arena || !arena) {
+        fprintf(stderr, "Out of memory\n");
+        return 1;
+    }
     JepaModel model;
     if (!load_jepa_model(model_arena, model_path, &model)) {
         return 1;
     }
 
     if (serve_addr) {
-        return run_http_daemon(model_arena, arena, &model, serve_addr);
+        return run_http_daemon(model_arena, arena, &model, serve_addr, io_timeout_ms);
     }
 
     size_t win_floats = (size_t)model.hdr.seq_len * model.hdr.num_channels;
@@ -632,26 +930,42 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Cannot open JSONL file: %s\n", jsonl_path);
             return 1;
         }
-        char *line_buf = (char *)megh_arena_alloc(model_arena, 256 * 1024);
+        char *line_buf = (char *)megh_arena_alloc(model_arena, JEPA_LINE_CAP);
         float *win = (float *)megh_arena_alloc(model_arena, win_floats * sizeof(float));
-        size_t idx = 0;
-        while (fgets(line_buf, 256 * 1024, jf)) {
+        if (!line_buf || !win) {
+            fclose(jf);
+            return 1;
+        }
+        size_t idx = 0, lineno = 0, rejected = 0;
+        while (fgets(line_buf, JEPA_LINE_CAP, jf)) {
+            lineno++;
             size_t len = strlen(line_buf);
+            if (len == JEPA_LINE_CAP - 1 && line_buf[len - 1] != '\n') {
+                int c;
+                while ((c = fgetc(jf)) != EOF && c != '\n') {}
+                fprintf(stderr, "Skipping oversized line %zu\n", lineno);
+                rejected++;
+                idx++;
+                continue;
+            }
             while (len > 0 && (line_buf[len - 1] == '\n' || line_buf[len - 1] == '\r')) len--;
             if (len == 0) continue;
             MEGH_SCRATCH_SCOPE(arena) {
+                float s = 0.0f;
                 if (parse_jsonl_window(arena, line_buf, len,
-                                       model.hdr.seq_len, model.hdr.num_channels, win)) {
-                    float s = score_window(arena, &model, win, 4);
+                                       model.hdr.seq_len, model.hdr.num_channels, win) &&
+                    score_window(arena, &model, win, JEPA_HORIZON, &s)) {
                     printf("{\"window_idx\":%zu,\"score\":%.6f,\"threshold\":%.6f,\"anomaly\":%s}\n",
                            idx, s, model.hdr.threshold, (s > model.hdr.threshold) ? "true" : "false");
                 } else {
-                    fprintf(stderr, "Skipping invalid window at line %zu\n", idx);
+                    fprintf(stderr, "Skipping invalid window %zu (line %zu)\n", idx, lineno);
+                    rejected++;
                 }
             }
             idx++;
         }
         fclose(jf);
+        if (rejected) fprintf(stderr, "rejected=%zu of %zu windows\n", rejected, idx);
         megh_arena_destroy(arena);
         megh_arena_destroy(model_arena);
         return 0;
@@ -664,45 +978,66 @@ int main(int argc, char **argv) {
             return 1;
         }
         float *win = (float *)megh_arena_alloc(arena, win_floats * sizeof(float));
-        if (fread(win, sizeof(float), win_floats, vf) != win_floats) {
+        if (!win || fread(win, sizeof(float), win_floats, vf) != win_floats) {
             fclose(vf);
             return 1;
         }
         fclose(vf);
-        float s = score_window(arena, &model, win, 4);
+        for (size_t i = 0; i < win_floats; i++) {
+            if (!f32_is_finite(win[i])) {
+                fprintf(stderr, "verify input contains non-finite values\n");
+                return 1;
+            }
+        }
+        float s = 0.0f;
+        if (!score_window(arena, &model, win, JEPA_HORIZON, &s)) {
+            fprintf(stderr, "scoring failed\n");
+            return 1;
+        }
         printf("score=%.8f\n", s);
         megh_arena_destroy(arena);
         megh_arena_destroy(model_arena);
         return 0;
     }
 
-    /* Stream synthetic windows through lock-free MeghRing and benchmark latency */
-    MeghRing *ring = megh_ring_create(model_arena, 64);
+    /* Benchmark: synthetic window, single thread, per-call latency percentiles */
     float *win = (float *)megh_arena_alloc(model_arena, win_floats * sizeof(float));
+    double *lat = (double *)malloc((size_t)iters * sizeof(double));
+    if (!win || !lat) {
+        free(lat);
+        return 1;
+    }
     for (size_t i = 0; i < win_floats; i++) {
         win[i] = 0.25f + 0.05f * sinf((float)i * 0.1f);
     }
 
-    for (int i = 0; i < 10; i++) {
-        (void)score_window(arena, &model, win, 4);
-    }
-
-    double t0 = now_sec();
     float last_score = 0.0f;
-    for (int i = 0; i < iters; i++) {
-        megh_ring_push(ring, win);
-        void *item = NULL;
-        if (megh_ring_pop(ring, &item)) {
-            last_score = score_window(arena, &model, (const float *)item, 4);
-        }
+    for (int i = 0; i < 10; i++) {
+        (void)score_window(arena, &model, win, JEPA_HORIZON, &last_score);
     }
-    double elapsed = now_sec() - t0;
-    double us_per_call = (elapsed / (double)iters) * 1e6;
-    double win_per_sec = (double)iters / elapsed;
 
-    printf("C11 megh runtime (batch=1, zero-malloc MeghArena + MeghRing): %.1f us/call | %.1f windows/s | sample_score=%.5f\n",
-           us_per_call, win_per_sec, last_score);
+    double t_all = now_sec();
+    for (int i = 0; i < iters; i++) {
+        double t0 = now_sec();
+        if (!score_window(arena, &model, win, JEPA_HORIZON, &last_score)) {
+            fprintf(stderr, "scoring failed\n");
+            free(lat);
+            return 1;
+        }
+        lat[i] = (now_sec() - t0) * 1e6;
+    }
+    double elapsed = now_sec() - t_all;
+    qsort(lat, (size_t)iters, sizeof(double), cmp_double);
+    double p50 = lat[(size_t)iters / 2];
+    size_t i99 = ((size_t)iters * 99) / 100;
+    if (i99 >= (size_t)iters) i99 = (size_t)iters - 1;
+    double p99 = lat[i99];
 
+    printf("C11 megh runtime (batch=1, single thread, arena scratch): mean=%.1f us p50=%.1f us p99=%.1f us | "
+           "%.1f windows/s | sample_score=%.5f\n",
+           (elapsed / (double)iters) * 1e6, p50, p99, (double)iters / elapsed, last_score);
+
+    free(lat);
     megh_arena_destroy(arena);
     megh_arena_destroy(model_arena);
     return 0;

@@ -107,6 +107,15 @@ class RealTelemetryDataset(Dataset):
     Supported .jsonl formats:
       1. Pre-windowed: {"window": [[c0..c5], ...]} or {"values": [flat...]}
       2. Tick-level: {"cpu_util": ..., "mem_util": ..., ...} (sliced into sliding windows)
+
+    An optional ``anomaly`` field (0/1) provides labels. Malformed JSON, missing channels,
+    non-finite values and too-short tick files raise ``ValueError`` instead of being
+    silently zero-filled, padded or skipped.
+
+    Attributes:
+        has_labels: True if any record carried an ``anomaly`` field.
+        gap: number of windows that overlap in time with their neighbour; use it as the
+            purge gap when splitting chronologically (see ``chronological_split``).
     """
 
     def __init__(
@@ -119,68 +128,127 @@ class RealTelemetryDataset(Dataset):
         super().__init__()
         import csv
         import json
+        import warnings
         from pathlib import Path
 
         p = Path(path)
         if not p.exists():
             raise FileNotFoundError(f"Telemetry file not found: {path}")
+        channels = CHANNEL_NAMES[:num_channels]
+        if len(channels) != num_channels:
+            raise ValueError(f"num_channels must be in [1, {len(CHANNEL_NAMES)}], got {num_channels}")
 
         windows: list[np.ndarray] = []
         labels: list[float] = []
         ticks: list[list[float]] = []
         tick_labels: list[float] = []
+        skipped = 0
+        has_labels = False
 
         if p.suffix.lower() == ".csv":
             with p.open("r", encoding="utf-8", newline="") as f:
                 reader = csv.DictReader(f)
-                for row in reader:
-                    vec = [float(row.get(ch, 0.0)) for ch in CHANNEL_NAMES[:num_channels]]
-                    ticks.append(vec)
-                    tick_labels.append(float(row.get("anomaly", 0.0)))
-        else:
-            for raw_line in p.read_text(encoding="utf-8").splitlines():
-                line = raw_line.strip()
-                if not line:
-                    continue
-                obj = json.loads(line)
-                label = float(obj.get("anomaly", 0.0))
-                if "window" in obj:
-                    arr = np.asarray(obj["window"], dtype=np.float32)
-                    if arr.shape == (seq_len, num_channels):
-                        windows.append(arr)
-                        labels.append(label)
-                elif "values" in obj:
-                    arr = np.asarray(obj["values"], dtype=np.float32)
-                    if arr.size == seq_len * num_channels:
-                        windows.append(arr.reshape(seq_len, num_channels))
-                        labels.append(label)
-                else:
-                    vec = [float(obj.get(ch, 0.0)) for ch in CHANNEL_NAMES[:num_channels]]
+                fields = reader.fieldnames or []
+                missing = [ch for ch in channels if ch not in fields]
+                if missing:
+                    raise ValueError(f"{path}: CSV is missing channel columns {missing}")
+                has_labels = "anomaly" in fields
+                for lineno, row in enumerate(reader, start=2):
+                    try:
+                        vec = [float(row[ch]) for ch in channels]
+                        label = float(row.get("anomaly") or 0.0)
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(f"{path}:{lineno}: non-numeric value") from exc
                     ticks.append(vec)
                     tick_labels.append(label)
+        else:
+            with p.open("r", encoding="utf-8") as f:
+                for lineno, raw_line in enumerate(f, start=1):
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(f"{path}:{lineno}: invalid JSON ({exc.msg})") from exc
+                    if not isinstance(obj, dict):
+                        raise ValueError(f"{path}:{lineno}: expected a JSON object")
+                    has_labels = has_labels or "anomaly" in obj
+                    try:
+                        label = float(obj.get("anomaly", 0.0))
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError(f"{path}:{lineno}: non-numeric anomaly label") from exc
+                    if "window" in obj or "values" in obj:
+                        try:
+                            arr = np.asarray(obj.get("window", obj.get("values")), dtype=np.float32)
+                            if arr.size != seq_len * num_channels:
+                                raise ValueError("wrong size")
+                            windows.append(arr.reshape(seq_len, num_channels))
+                            labels.append(label)
+                        except (TypeError, ValueError):
+                            skipped += 1
+                    else:
+                        missing = [ch for ch in channels if ch not in obj]
+                        if missing:
+                            raise ValueError(f"{path}:{lineno}: missing channels {missing}")
+                        try:
+                            ticks.append([float(obj[ch]) for ch in channels])
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError(f"{path}:{lineno}: non-numeric channel value") from exc
+                        tick_labels.append(label)
 
+        if skipped:
+            warnings.warn(f"{path}: skipped {skipped} windows that are not {seq_len}x{num_channels}")
+
+        gap = 0
         if ticks:
             tick_arr = np.asarray(ticks, dtype=np.float32)
-            # Pad if fewer than seq_len ticks were recorded
             if len(tick_arr) < seq_len:
-                pad = np.repeat(tick_arr[-1:], seq_len - len(tick_arr), axis=0)
-                tick_arr = np.concatenate([tick_arr, pad], axis=0)
-                tick_labels.extend([tick_labels[-1]] * (seq_len - len(tick_labels)))
-            for start in range(0, len(tick_arr) - seq_len + 1, max(stride, 1)):
+                raise ValueError(f"{path}: need at least {seq_len} ticks, found {len(tick_arr)}")
+            step = max(stride, 1)
+            for start in range(0, len(tick_arr) - seq_len + 1, step):
                 windows.append(tick_arr[start : start + seq_len])
                 labels.append(float(max(tick_labels[start : start + seq_len])))
+            gap = -(-seq_len // step)  # ceil: windows closer than this share ticks
 
         if not windows:
             raise ValueError(f"No valid {seq_len}x{num_channels} telemetry windows found in {path}")
 
-        self.x = torch.from_numpy(np.stack(windows, axis=0))
+        x = np.stack(windows, axis=0)
+        if not np.isfinite(x).all():
+            raise ValueError(f"{path}: telemetry contains NaN or infinite values")
+        self.x = torch.from_numpy(x)
         self.y = torch.tensor(labels, dtype=torch.float32)
+        self.has_labels = has_labels
+        self.gap = gap
 
     def __len__(self) -> int:
         return self.x.size(0)
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor]:
         return self.x[idx], self.y[idx]
+
+
+def chronological_split(
+    n: int,
+    fractions: Tuple[float, float, float] = (0.6, 0.2, 0.2),
+    gap: int = 0,
+) -> Tuple[range, range, range]:
+    """Split ``n`` time-ordered windows into contiguous train/calibration/test blocks.
+
+    ``gap`` windows are dropped between blocks so that overlapping windows never straddle a
+    boundary (use ``RealTelemetryDataset.gap``).
+    """
+    if abs(sum(fractions) - 1.0) > 1e-6 or any(f <= 0 for f in fractions):
+        raise ValueError("fractions must be positive and sum to 1")
+    c1 = int(n * fractions[0])
+    c2 = int(n * (fractions[0] + fractions[1]))
+    blocks = (range(0, c1), range(c1 + gap, c2), range(c2 + gap, n))
+    if any(len(b) == 0 for b in blocks):
+        raise ValueError(
+            f"not enough windows ({n}) for a train/calibration/test split with gap={gap}; collect more data"
+        )
+    return blocks
 
 
 def sample_jepa_masks(

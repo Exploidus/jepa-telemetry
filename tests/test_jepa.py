@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import os
+import socket
 import subprocess
+import time
+import urllib.request
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from jepa_telemetry.data import TelemetryDataset, sample_jepa_masks
@@ -32,15 +38,24 @@ def test_forward_and_stop_gradient():
 
 
 def _runtime_bin() -> Path:
+    override = os.environ.get("JEPA_RUNTIME_BIN")  # e.g. the ASan build
+    if override:
+        return Path(override)
     root = Path(__file__).resolve().parents[1] / "c_runtime"
     exe = root / "jepa_runtime.exe"
     return exe if exe.exists() else (root / "jepa_runtime")
 
 
-def test_c11_megh_runtime_matches_pytorch(tmp_path: Path):
+@pytest.fixture(scope="module")
+def runtime() -> Path:
     exe = _runtime_bin()
     if not exe.exists():
-        return
+        pytest.skip(f"C runtime not built ({exe}); run `make`")
+    return exe
+
+
+def test_c11_megh_runtime_matches_pytorch(tmp_path: Path, runtime: Path):
+    exe = runtime
 
     torch.manual_seed(7)
     cfg = JEPAConfig()
@@ -66,12 +81,8 @@ def test_c11_megh_runtime_matches_pytorch(tmp_path: Path):
     assert abs(c_score - py_score) < 1e-4
 
 
-def test_c11_jsonl_scoring(tmp_path: Path):
-    import json
-
-    exe = _runtime_bin()
-    if not exe.exists():
-        return
+def test_c11_jsonl_scoring(tmp_path: Path, runtime: Path):
+    exe = runtime
 
     torch.manual_seed(11)
     cfg = JEPAConfig()
@@ -98,69 +109,295 @@ def test_c11_jsonl_scoring(tmp_path: Path):
     assert isinstance(parsed[0]["anomaly"], bool)
 
 
-def test_real_telemetry_dataset_and_http_daemon(tmp_path: Path):
-    import json
-    import socket
-    import time
-    import urllib.request
-
+def test_real_telemetry_dataset_ticks(tmp_path: Path):
     from jepa_telemetry.collect import sample_host_metrics
     from jepa_telemetry.data import RealTelemetryDataset
 
-    # 1. Tick-level JSONL -> sliding windows
     ticks_file = tmp_path / "ticks.jsonl"
     m = sample_host_metrics()
     ticks_file.write_text("\n".join(json.dumps(m) for _ in range(150)) + "\n", encoding="utf-8")
     ds = RealTelemetryDataset(str(ticks_file), seq_len=128, num_channels=6, stride=8)
     assert len(ds) >= 2
     assert ds[0][0].shape == (128, 6)
+    assert ds.gap == 16  # ceil(128 / 8)
 
-    exe = _runtime_bin()
-    if not exe.exists():
-        return
 
-    cfg = JEPAConfig()
-    model = TelemetryJEPA(cfg).eval()
-    model_bin = tmp_path / "daemon.jepa"
-    export_jepa_binary(model, model_bin, threshold=0.05)
+# ---------------------------------------------------------------- Python-side regressions
+def test_target_branch_stays_in_eval_mode():
+    model = TelemetryJEPA(JEPAConfig())
+    model.train()
+    assert model.context_encoder.training
+    assert not model.target_encoder.training and not model.target_tokenizer.training
+    model.eval()
+    model.train(True)
+    assert not model.target_encoder.training
 
-    # Pick an ephemeral free port
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
 
-    proc = subprocess.Popen(
-        [str(exe), "--model", str(model_bin), "--serve", f"127.0.0.1:{port}"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+def test_roc_auc_matches_bruteforce_and_nan_for_one_class():
+    from jepa_telemetry.train import compute_average_precision, compute_roc_auc
+
+    rng = np.random.default_rng(0)
+    scores = rng.integers(0, 6, 300).astype(float)  # many ties
+    labels = (rng.random(300) < 0.3).astype(float)
+    pos, neg = scores[labels == 1], scores[labels == 0]
+    brute = ((pos[:, None] > neg[None, :]).sum() + 0.5 * (pos[:, None] == neg[None, :]).sum()) / (
+        len(pos) * len(neg)
     )
-    try:
-        # Wait briefly for daemon startup
-        for _ in range(30):
+    assert compute_roc_auc(scores, labels) == pytest.approx(brute)
+    assert np.isnan(compute_roc_auc(scores, np.zeros(300)))
+    assert np.isnan(compute_average_precision(scores, np.zeros(300)))
+    assert compute_average_precision(np.array([0.9, 0.8, 0.1]), np.array([1, 1, 0])) == pytest.approx(1.0)
+
+
+def test_chronological_split_has_purge_gap():
+    from jepa_telemetry.data import chronological_split
+
+    tr, ca, te = chronological_split(100, gap=16)
+    assert tr.stop + 16 <= ca.start and ca.stop + 16 <= te.start and te.stop == 100
+    with pytest.raises(ValueError):
+        chronological_split(10, gap=16)
+
+
+def test_train_uses_heldout_calibration_and_exports(tmp_path: Path):
+    from jepa_telemetry.train import train_jepa
+
+    out = tmp_path / "m.jepa"
+    _, metrics = train_jepa(
+        epochs=1, batch_size=64, device_str="cpu", export_path=out, seed=1,
+        num_train=128, num_calib=128, num_eval=128,
+    )
+    assert metrics["threshold_source"] == "given"
+    assert 0.0 <= metrics["fpr"] <= 1.0 and metrics["n_anomalous"] > 0
+    assert out.exists() and out.read_bytes()[:8] == b"JEPA0001"
+
+
+def test_real_data_loader_rejects_bad_input(tmp_path: Path):
+    from jepa_telemetry.data import CHANNEL_NAMES, RealTelemetryDataset
+
+    bad_json = tmp_path / "bad.jsonl"
+    bad_json.write_text("{not json}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid JSON"):
+        RealTelemetryDataset(str(bad_json))
+
+    missing = tmp_path / "missing.csv"
+    missing.write_text("cpu_util,mem_util\n0.1,0.2\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing channel"):
+        RealTelemetryDataset(str(missing))
+
+    short = tmp_path / "short.jsonl"
+    short.write_text("\n".join(json.dumps({c: 0.1 for c in CHANNEL_NAMES}) for _ in range(5)), encoding="utf-8")
+    with pytest.raises(ValueError, match="at least"):
+        RealTelemetryDataset(str(short))
+
+    nan = tmp_path / "nan.jsonl"
+    row = {c: 0.1 for c in CHANNEL_NAMES}
+    row["cpu_util"] = float("nan")
+    nan.write_text("\n".join(json.dumps(row) for _ in range(130)), encoding="utf-8")
+    with pytest.raises(ValueError, match="NaN"):
+        RealTelemetryDataset(str(nan))
+
+
+def test_export_rejects_nonfinite_weights_and_threshold(tmp_path: Path):
+    model = TelemetryJEPA(JEPAConfig())
+    with pytest.raises(ValueError, match="threshold"):
+        export_jepa_binary(model, tmp_path / "a.jepa", threshold=float("nan"))
+    with torch.no_grad():
+        model.pred_out.weight[0, 0] = float("inf")
+    with pytest.raises(ValueError, match="non-finite"):
+        export_jepa_binary(model, tmp_path / "b.jepa")
+
+
+def test_collect_proc_parsers():
+    from jepa_telemetry.collect import (
+        parse_meminfo, parse_proc_diskstats, parse_proc_net_dev, parse_proc_stat_cpu,
+    )
+
+    assert parse_proc_stat_cpu("cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 1 1 1 1 1 1 1\n") == (150, 1000)
+    assert parse_meminfo("MemTotal: 1000 kB\nMemAvailable: 250 kB\n") == pytest.approx(0.75)
+    net = "Inter-|   Receive\n face |bytes\n    lo: 999 1 0 0 0 0 0 0 0\n  eth0: 1234 1 0 0 0 0 0 0 0\n"
+    assert parse_proc_net_dev(net) == 1234
+    disk = (
+        "   8       0 sda 10 0 0 0 20 0 0 0 0 0 0\n"
+        "   8       1 sda1 99 0 0 0 99 0 0 0 0 0 0\n"
+        " 259       0 nvme0n1 5 0 0 0 7 0 0 0 0 0 0\n"
+    )
+    # reads completed + writes completed of whole disks only: (10 + 20) + (5 + 7); sda1 is skipped
+    assert parse_proc_diskstats(disk) == 42
+
+
+def test_host_sampler_channels_in_range():
+    from jepa_telemetry.collect import CHANNELS, HostSampler
+
+    sample = HostSampler().sample()
+    assert tuple(sample) == CHANNELS
+    assert all(0.0 <= v <= 1.0 for v in sample.values())
+
+
+# ---------------------------------------------------------------- C runtime hardening
+def _model_file(tmp_path: Path, name: str = "m.jepa", seed: int = 3) -> Path:
+    torch.manual_seed(seed)
+    path = tmp_path / name
+    export_jepa_binary(TelemetryJEPA(JEPAConfig()).eval(), path, threshold=0.05)
+    return path
+
+
+def _run(exe: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=timeout)
+
+
+def test_c11_rejects_malformed_model_files(tmp_path: Path, runtime: Path):
+    good = _model_file(tmp_path).read_bytes()
+    cases = {
+        "truncated": good[: len(good) // 2],
+        "trailing": good + b"\x00\x00\x00\x00",
+        "bad_magic": b"XXXXXXXX" + good[8:],
+        "empty": b"",
+        "header_only": good[:44],
+    }
+    zero_patch = bytearray(good)
+    zero_patch[12:16] = (0).to_bytes(4, "little")  # patch_size = 0
+    cases["patch_size_zero"] = bytes(zero_patch)
+    huge = bytearray(good)
+    huge[20:24] = (0xFFFFFFF0).to_bytes(4, "little")  # d_model ~ 4e9
+    cases["huge_d_model"] = bytes(huge)
+    nan_thr = bytearray(good)
+    nan_thr[40:44] = b"\x00\x00\xc0\x7f"  # threshold = NaN
+    cases["nan_threshold"] = bytes(nan_thr)
+
+    for name, blob in cases.items():
+        f = tmp_path / f"{name}.jepa"
+        f.write_bytes(blob)
+        r = _run(runtime, "--model", str(f), "--iters", "1")
+        assert r.returncode == 1, f"{name}: expected clean rejection, got rc={r.returncode}\n{r.stderr}"
+
+
+def test_c11_rejects_unknown_arguments(runtime: Path):
+    assert _run(runtime, "--bogus").returncode == 2
+
+
+def test_c11_rejects_nonfinite_and_overflowing_inputs(tmp_path: Path, runtime: Path):
+    model = _model_file(tmp_path)
+    vals = [0.25] * (128 * 6)
+    lines = []
+    for bad in ("1e999", "1e300", "-1e39"):
+        lines.append('{"values":[' + ",".join([bad] + [str(v) for v in vals[1:]]) + "]}")
+    lines.append(json.dumps({"values": vals}))  # one good window at the end
+    jsonl = tmp_path / "w.jsonl"
+    jsonl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    r = _run(runtime, "--model", str(model), "--score-jsonl", str(jsonl))
+    assert r.returncode == 0
+    out = [json.loads(x) for x in r.stdout.splitlines()]
+    assert [o["window_idx"] for o in out] == [3]
+    assert np.isfinite(out[0]["score"])
+    assert r.stderr.count("Skipping invalid window") == 3 and "rejected=3 of 4" in r.stderr
+
+
+def test_c11_jsonl_oversized_line_is_skipped(tmp_path: Path, runtime: Path):
+    model = _model_file(tmp_path)
+    good = json.dumps({"values": [0.25] * (128 * 6)})
+    jsonl = tmp_path / "w.jsonl"
+    jsonl.write_text("x" * (300 * 1024) + "\n" + good + "\n", encoding="utf-8")
+    r = _run(runtime, "--model", str(model), "--score-jsonl", str(jsonl))
+    assert r.returncode == 0 and "oversized" in r.stderr
+    assert [json.loads(x)["window_idx"] for x in r.stdout.splitlines()] == [1]
+
+
+class _Daemon:
+    def __init__(self, exe: Path, model: Path, extra: tuple[str, ...] = ()):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.proc = subprocess.Popen(
+            [str(exe), "--model", str(model), "--serve", f"127.0.0.1:{self.port}", *extra],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for _ in range(50):
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as resp:
-                    health = json.loads(resp.read().decode("utf-8"))
-                    assert health["status"] == "ok"
-                    break
+                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=1):
+                    return
             except Exception:
                 time.sleep(0.1)
-        else:
-            raise AssertionError("C11 daemon did not become healthy in time")
+        self.stop()
+        raise AssertionError("C11 daemon did not become healthy in time")
 
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/score",
-            data=json.dumps({"window": ds[0][0].tolist()}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            scored = json.loads(resp.read().decode("utf-8"))
-            assert "score" in scored and isinstance(scored["anomaly"], bool)
+    def raw(self, payload: bytes, timeout: float = 10.0) -> bytes:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=timeout) as c:
+            c.sendall(payload)
+            chunks = []
+            while True:
+                try:
+                    b = c.recv(65536)
+                except socket.timeout:
+                    break
+                if not b:
+                    break
+                chunks.append(b)
+            return b"".join(chunks)
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=2) as resp:
-            prom = resp.read().decode("utf-8")
-            assert "jepa_windows_total 1" in prom
-    finally:
-        proc.terminate()
-        proc.wait(timeout=5)
+    def stop(self):
+        self.proc.terminate()
+        self.proc.wait(timeout=10)
+
+
+@pytest.fixture()
+def daemon(tmp_path: Path, runtime: Path):
+    d = _Daemon(runtime, _model_file(tmp_path), ("--io-timeout-ms", "300"))
+    yield d
+    d.stop()
+
+
+def _post(body: bytes, header: bytes = b"Content-Length") -> bytes:
+    return b"POST /score HTTP/1.1\r\nHost: x\r\n" + header + b": " + str(len(body)).encode() + b"\r\n\r\n" + body
+
+
+def test_daemon_scores_health_and_metrics(daemon: _Daemon):
+    body = json.dumps({"window": [[0.25] * 6] * 128}).encode()
+    resp = daemon.raw(_post(body))
+    assert resp.startswith(b"HTTP/1.1 200") and b'"score"' in resp
+    health = urllib.request.urlopen(f"http://127.0.0.1:{daemon.port}/health", timeout=2).read()
+    assert json.loads(health)["status"] == "ok"
+    prom = urllib.request.urlopen(f"http://127.0.0.1:{daemon.port}/metrics", timeout=2).read().decode()
+    assert "jepa_windows_total 1" in prom and "jepa_rejected_total 0" in prom
+
+
+def test_daemon_content_length_header_is_case_insensitive(daemon: _Daemon):
+    body = json.dumps({"values": [0.25] * 768}).encode()
+    for header in (b"content-length", b"CONTENT-LENGTH", b"Content-length"):
+        assert daemon.raw(_post(body, header)).startswith(b"HTTP/1.1 200"), header
+
+
+def test_daemon_rejects_bad_requests(daemon: _Daemon):
+    nan_body = b'{"values":[' + b",".join([b"1e999"] + [b"0.25"] * 767) + b"]}"
+    assert daemon.raw(_post(nan_body)).startswith(b"HTTP/1.1 400")
+    assert daemon.raw(_post(b"not json")).startswith(b"HTTP/1.1 400")
+    huge = b"POST /score HTTP/1.1\r\nContent-Length: 99999999\r\n\r\n"
+    assert daemon.raw(huge).startswith(b"HTTP/1.1 413")
+    chunked = b"POST /score HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+    assert daemon.raw(chunked).startswith(b"HTTP/1.1 501")
+    conflicting = b"POST /score HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nxx"
+    assert daemon.raw(conflicting).startswith(b"HTTP/1.1 400")
+    assert daemon.raw(b"GET /nope HTTP/1.1\r\nHost: x\r\n\r\n").startswith(b"HTTP/1.1 404")
+    prom = urllib.request.urlopen(f"http://127.0.0.1:{daemon.port}/metrics", timeout=2).read().decode()
+    assert "jepa_rejected_total 2" in prom  # the non-finite body and the invalid JSON body
+
+
+def test_daemon_slow_client_does_not_block_others(daemon: _Daemon):
+    slow = socket.create_connection(("127.0.0.1", daemon.port), timeout=10)
+    slow.sendall(b"POST /score HTTP/1.1\r\nContent-Le")  # never finishes
+    t0 = time.perf_counter()
+    health = urllib.request.urlopen(f"http://127.0.0.1:{daemon.port}/health", timeout=5).read()
+    waited = time.perf_counter() - t0
+    assert json.loads(health)["status"] == "ok"
+    assert waited < 3.0  # bounded by --io-timeout-ms / the request deadline, not unbounded
+    slow.close()
+
+
+def test_baselines_fit_and_score_shapes():
+    from jepa_telemetry.baselines import fit_baselines
+    from jepa_telemetry.data import TelemetryDataset
+
+    train = TelemetryDataset(num_samples=64, seq_len=128, anomaly_ratio=0.0, seed=1).x.numpy()
+    test = TelemetryDataset(num_samples=32, seq_len=128, anomaly_ratio=0.5, seed=2)
+    for name, scorer in fit_baselines(train).items():
+        s = scorer(test.x.numpy())
+        assert s.shape == (32,) and np.isfinite(s).all(), name

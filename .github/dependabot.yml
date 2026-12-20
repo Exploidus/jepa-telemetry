@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # Keeps the GitHub Actions used by CI/security workflows current (they are pinned by tag).
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"

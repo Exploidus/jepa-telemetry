@@ -100,6 +100,18 @@ class TelemetryJEPA(nn.Module):
         )
         self.pred_out = nn.Linear(cfg.predictor_dim, cfg.d_model)
 
+        self._freeze_target_mode()
+
+    def _freeze_target_mode(self) -> None:
+        # The EMA target branch is a teacher: dropout there only adds noise to the targets.
+        self.target_tokenizer.eval()
+        self.target_encoder.eval()
+
+    def train(self, mode: bool = True) -> "TelemetryJEPA":
+        super().train(mode)
+        self._freeze_target_mode()
+        return self
+
     def _context_parameters(self):
         yield from self.tokenizer.parameters()
         yield self.pos_embed

@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -25,6 +28,11 @@ jobs:
 
       - name: Build C11 runtime and run pytest
         run: make test
+
+      - name: Re-run the suite against the ASan + UBSan build of the C11 runtime
+        run: |
+          make asan
+          JEPA_RUNTIME_BIN=$PWD/c_runtime/jepa_runtime_asan python -m pytest -q
 
       - name: Smoke test training and C11 runtime benchmark
         run: |

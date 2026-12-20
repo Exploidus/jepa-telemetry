@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import struct
 from pathlib import Path
 from typing import BinaryIO
@@ -13,6 +14,8 @@ import torch.nn as nn
 from jepa_telemetry.model import TelemetryJEPA, TransformerEncoder
 
 MAGIC = b"JEPA0001"
+# The C runtime scores the trailing 4 patches and needs at least one context patch.
+RUNTIME_HORIZON_PATCHES = 4
 
 
 def _write_f32(f: BinaryIO, tensor: torch.Tensor) -> None:
@@ -48,8 +51,20 @@ def _write_encoder(f: BinaryIO, enc: TransformerEncoder) -> None:
 def export_jepa_binary(model: TelemetryJEPA, out_path: str | Path, threshold: float = 0.05) -> Path:
     """Write model hyperparameters, threshold, and float32 weights into a .jepa file."""
     path = Path(out_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     cfg = model.cfg
+    if cfg.num_patches <= RUNTIME_HORIZON_PATCHES:
+        raise ValueError(
+            f"the C runtime needs num_patches > {RUNTIME_HORIZON_PATCHES}, got {cfg.num_patches}"
+        )
+    if cfg.d_model % cfg.n_heads or cfg.predictor_dim % cfg.n_heads:
+        raise ValueError("d_model and predictor_dim must be divisible by n_heads")
+    for name, tensor in model.state_dict().items():
+        if tensor.is_floating_point() and not bool(torch.isfinite(tensor).all()):
+            raise ValueError(f"refusing to export non-finite weights ({name})")
+    threshold = float(threshold)
+    if not math.isfinite(threshold) or threshold < 0.0:
+        raise ValueError(f"threshold must be a finite, non-negative number, got {threshold!r}")
+    path.parent.mkdir(parents=True, exist_ok=True)
 
     with path.open("wb") as f:
         f.write(MAGIC)

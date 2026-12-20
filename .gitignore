@@ -7,3 +7,4 @@ dist/
 artifacts/
 c_runtime/jepa_runtime
 c_runtime/jepa_runtime.exe
+c_runtime/jepa_runtime_asan
