@@ -104,8 +104,21 @@ Scoring looks at the last 32 time steps (4 patches) of a window.
 | VAR(1) residual | 1.0000 |
 
 The synthetic anomalies are large level shifts, so simple baselines are already perfect: **this
-benchmark is saturated and cannot rank detectors.** It only shows the pipeline works end to end. A
-meaningful comparison needs real or public data with subtler anomalies.
+benchmark is saturated and cannot rank detectors.** It only shows the pipeline works end to end.
+
+## Public benchmark: Server Machine Dataset (SMD, 38 channels)
+
+`python -m jepa_telemetry.bench_smd --epochs 12 --device cuda --seed 0` (window-level evaluation on the trailing 32 steps without point-adjustment; train on first 80% of `train/`, calibrate on last 20%):
+
+| Machine | Pos rate | JEPA ROC / PR | z-score ROC / PR | VAR(1) ROC / PR |
+|---|---|---|---|---|
+| `machine-1-1` | 0.103 | **0.9184** / 0.5216 | 0.8098 / 0.4084 | 0.9107 / **0.6925** |
+| `machine-1-2` | 0.035 | 0.8962 / 0.5035 | **0.9203** / **0.6147** | 0.8830 / 0.4868 |
+| `machine-2-1` | 0.066 | 0.7534 / 0.3924 | 0.7370 / **0.4114** | **0.8587** / 0.4093 |
+| `machine-3-1` | 0.015 | 0.6900 / 0.0311 | **0.8365** / **0.6329** | 0.8209 / 0.4297 |
+| **Mean (4 machines)** | — | 0.8145 / 0.3621 | 0.8259 / **0.5168** | **0.8683** / 0.5045 |
+
+On real 38-channel server telemetry, untuned 12-epoch JEPA beats `z-score` and `VAR(1)` on `machine-1-1` ROC-AUC (`0.9184`), but trails `VAR(1)` (`0.8683` vs `0.8145` mean ROC-AUC) and `z-score` (`0.5168` vs `0.3621` mean PR-AUC) overall, particularly on rare-anomaly machines (`machine-3-1`).
 
 ## Latency
 

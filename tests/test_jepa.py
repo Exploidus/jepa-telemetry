@@ -551,3 +551,22 @@ def test_burst_of_garbage_connections_is_survivable(tmp_path: Path, runtime: Pat
         assert fetch("127.0.0.1", d.port, "/health")[0] == 200
     finally:
         d.stop()
+
+
+def test_smd_windowing_labels_trailing_horizon_only():
+    from jepa_telemetry.bench_smd import make_smd_windows
+
+    rng = np.random.default_rng(7)
+    series = rng.standard_normal((160, 4)).astype(np.float32)
+    labels = np.zeros(160, dtype=np.int64)
+    # Anomaly only in the context region (< 128 - 32 = 96) of the first window
+    labels[10:20] = 1
+    # Anomaly at index 135: outside window 0 trailing (96..128), inside window 1 (112..144) and 2 (128..160)
+    labels[135] = 1
+
+    windows, win_labels = make_smd_windows(
+        series, labels, seq_len=128, stride=16, horizon=32
+    )
+    assert windows.shape == (3, 128, 4)
+    assert win_labels.tolist() == [0.0, 1.0, 1.0]
+
