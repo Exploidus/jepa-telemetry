@@ -129,6 +129,10 @@ typedef struct {
     float *pred_pos;
     TransformerEncoder pred_enc;
     Linear pred_out;
+    /* Optional v2 latent Mahalanobis parameters */
+    int has_maha;
+    float *maha_mean;
+    float *maha_inv_cov;
 } JepaModel;
 
 /* ------------------------------------------------------------------------ */
@@ -143,12 +147,16 @@ static uint64_t n_encoder(uint64_t layers, uint64_t d) {
     return layers * per_layer + n_ln(d);
 }
 
-static uint64_t jepa_expected_floats(const JepaHeader *h) {
+static uint64_t jepa_expected_floats(const JepaHeader *h, int has_maha) {
     uint64_t P = (uint64_t)h->patch_size * h->num_channels;
     uint64_t D = h->d_model, DP = h->predictor_dim, N = h->num_patches;
     uint64_t branch = n_linear(D, P) + n_ln(D) + N * D + n_encoder(h->encoder_layers, D);
-    return 2 * branch + n_linear(DP, D) + DP + N * DP +
-           n_encoder(h->predictor_layers, DP) + n_linear(D, DP);
+    uint64_t total = 2 * branch + n_linear(DP, D) + DP + N * DP +
+                     n_encoder(h->predictor_layers, DP) + n_linear(D, DP);
+    if (has_maha) {
+        total += D + D * D;
+    }
+    return total;
 }
 
 static int jepa_header_valid(const JepaHeader *h) {
@@ -219,10 +227,18 @@ static int load_jepa_model_fp(MeghArena *arena, FILE *f, JepaModel *m) {
     }
 
     char magic[8];
-    if (fread(magic, 1, 8, f) != 8 || memcmp(magic, "JEPA0001", 8) != 0) {
+    if (fread(magic, 1, 8, f) != 8) {
         jepa_err("Invalid JEPA magic header\n");
         return 0;
     }
+    int has_maha = 0;
+    if (memcmp(magic, "JEPA0002", 8) == 0) {
+        has_maha = 1;
+    } else if (memcmp(magic, "JEPA0001", 8) != 0) {
+        jepa_err("Invalid JEPA magic header\n");
+        return 0;
+    }
+    m->has_maha = has_maha;
 
     uint32_t meta[8];
     uint32_t thresh_bits = 0;
@@ -254,7 +270,7 @@ static int load_jepa_model_fp(MeghArena *arena, FILE *f, JepaModel *m) {
         return 0;
     }
 
-    uint64_t expected = (uint64_t)JEPA_HEADER_BYTES + 4ull * jepa_expected_floats(&m->hdr);
+    uint64_t expected = (uint64_t)JEPA_HEADER_BYTES + 4ull * jepa_expected_floats(&m->hdr, has_maha);
     if ((uint64_t)fsz != expected) {
         jepa_err("Model file is %ld bytes but its header implies %llu\n", fsz, (unsigned long long)expected);
         return 0;
@@ -284,6 +300,19 @@ static int load_jepa_model_fp(MeghArena *arena, FILE *f, JepaModel *m) {
     ok &= (m->mask_token != NULL && m->pred_pos != NULL);
     ok &= read_encoder(arena, f, &m->pred_enc, m->hdr.predictor_layers, DP);
     ok &= read_linear(arena, f, &m->pred_out, D, DP);
+    if (ok && has_maha) {
+        m->maha_mean = read_f32(arena, f, D);
+        m->maha_inv_cov = read_f32(arena, f, (size_t)D * D);
+        ok &= (m->maha_mean != NULL && m->maha_inv_cov != NULL);
+        if (ok) {
+            for (uint32_t i = 0; i < D; i++) {
+                if (!f32_is_finite(m->maha_mean[i])) return 0;
+            }
+            for (size_t i = 0; i < (size_t)D * D; i++) {
+                if (!f32_is_finite(m->maha_inv_cov[i])) return 0;
+            }
+        }
+    }
     return ok;
 }
 
@@ -439,6 +468,37 @@ static int score_window_inner(
     uint32_t split = N - horizon_patches;
     uint32_t D = m->hdr.d_model;
     uint32_t DP = m->hdr.predictor_dim;
+
+    if (m->has_maha) {
+        float *tgt_tok = (float *)megh_arena_alloc(arena, (size_t)N * D * sizeof(float));
+        float *tgt_all = (float *)megh_arena_alloc(arena, (size_t)N * D * sizeof(float));
+        double *diff = (double *)megh_arena_alloc(arena, (size_t)D * sizeof(double));
+        if (!tgt_tok || !tgt_all || !diff) return 0;
+        linear_fwd(window, &m->tgt_tok_proj, N, tgt_tok);
+        layernorm_fwd(tgt_tok, m->tgt_tok_norm.w, m->tgt_tok_norm.b, N, D, tgt_all);
+        for (uint32_t i = 0; i < N * D; i++) tgt_all[i] += m->tgt_pos[i];
+        if (!encoder_fwd(arena, &m->tgt_enc, m->hdr.n_heads, N, D, tgt_all)) return 0;
+
+        double max_dist = 0.0;
+        for (uint32_t p = 0; p < horizon_patches; p++) {
+            const float *z = tgt_all + (size_t)(split + p) * D;
+            for (uint32_t i = 0; i < D; i++) {
+                diff[i] = (double)z[i] - (double)m->maha_mean[i];
+            }
+            double dist = 0.0;
+            for (uint32_t i = 0; i < D; i++) {
+                const float *row = m->maha_inv_cov + (size_t)i * D;
+                double row_dot = 0.0;
+                for (uint32_t j = 0; j < D; j++) {
+                    row_dot += (double)row[j] * diff[j];
+                }
+                dist += diff[i] * row_dot;
+            }
+            if (p == 0 || dist > max_dist) max_dist = dist;
+        }
+        *out_score = (float)max_dist;
+        return 1;
+    }
 
     /* 1. Context encoder on [0..split) */
     float *ctx_tok = (float *)megh_arena_alloc(arena, (size_t)split * D * sizeof(float));

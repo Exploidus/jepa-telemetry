@@ -586,3 +586,48 @@ def test_latent_mahalanobis_scores_outliers_higher():
     assert torch.isfinite(s_norm).all() and torch.isfinite(s_out).all()
     assert float(s_out.mean()) > float(s_norm.mean())
 
+
+def test_c11_jepa0002_mahalanobis_matches_pytorch(tmp_path: Path, runtime: Path):
+    from jepa_telemetry.export import export_jepa_binary
+    from jepa_telemetry.model import JEPAConfig, TelemetryJEPA, fit_latent_mahalanobis
+
+    torch.manual_seed(3)
+    cfg = JEPAConfig(seq_len=128, patch_size=8, num_channels=6, d_model=64, predictor_dim=32)
+    model = TelemetryJEPA(cfg).eval()
+    normal = torch.randn(32, 128, 6) * 0.25
+    maha = fit_latent_mahalanobis(model.encode_target_latents(normal))
+    x = torch.randn(2, 128, 6) * 0.5
+    with torch.no_grad():
+        py_scores = maha.score(model.encode_target_latents(x), reduce="max").tolist()
+
+    jepa_path = tmp_path / "maha.jepa"
+    export_jepa_binary(model, jepa_path, threshold=10.0, mahalanobis=maha)
+    assert jepa_path.read_bytes()[:8] == b"JEPA0002"
+
+    # Truncated JEPA0002 must be rejected
+    bad_path = tmp_path / "bad_maha.jepa"
+    bad_path.write_bytes(jepa_path.read_bytes()[:-16])
+    jsonl_file = tmp_path / "windows.jsonl"
+    jsonl_file.write_text(
+        "\n".join(json.dumps({"values": row.reshape(-1).tolist()}) for row in x.numpy()) + "\n"
+    )
+    bad_res = subprocess.run(
+        [str(runtime), "--model", str(bad_path), "--score-jsonl", str(jsonl_file)],
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    assert bad_res.returncode != 0
+
+    res = subprocess.run(
+        [str(runtime), "--model", str(jepa_path), "--score-jsonl", str(jsonl_file)],
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=15,
+    )
+    c_scores = [json.loads(line)["score"] for line in res.stdout.strip().splitlines()]
+    assert len(c_scores) == 2
+    for py_s, c_s in zip(py_scores, c_scores):
+        assert abs(py_s - c_s) < 1e-2, f"PyTorch={py_s} vs C11={c_s}"
+

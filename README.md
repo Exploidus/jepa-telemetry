@@ -118,7 +118,7 @@ benchmark is saturated and cannot rank detectors.** It only shows the pipeline w
 | `machine-3-1` | 0.015 | 0.6900 / 0.0311 | **0.9391** / **0.7891** | 0.8365 / 0.6329 | 0.8209 / 0.4297 |
 | **Mean (4 machines)** | — | 0.8145 / 0.3621 | **0.8874** / **0.6316** | 0.8259 / 0.5168 | 0.8683 / 0.5045 |
 
-Pure prediction error (`JEPA-pred`) struggles on sustained anomalies where both context and horizon are anomalous (`0.8145` / `0.3621` mean). Scoring max Mahalanobis distance in the target-encoder latent space (`JEPA-maha`, fitted on normal training latents) raises mean performance to **0.8874 ROC-AUC / 0.6316 PR-AUC**, beating both `VAR(1)` (`0.8683` / `0.5045`) and `z-score` (`0.8259` / `0.5168`). Note that the C11 daemon currently exports `JEPA-pred` only.
+Pure prediction error (`JEPA-pred`) struggles on sustained anomalies where both context and horizon are anomalous (`0.8145` / `0.3621` mean). Scoring max Mahalanobis distance in the target-encoder latent space (`JEPA-maha`, fitted on normal training latents) raises mean performance to **0.8874 ROC-AUC / 0.6316 PR-AUC**, beating both `VAR(1)` (`0.8683` / `0.5045`) and `z-score` (`0.8259` / `0.5168`). Train with `--scoring maha` to export `JEPA0002` binaries so the C11 daemon scores with `JEPA-maha`.
 
 ## Latency
 

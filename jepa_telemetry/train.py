@@ -29,7 +29,7 @@ from jepa_telemetry.data import (
     sample_jepa_masks,
 )
 from jepa_telemetry.export import export_jepa_binary
-from jepa_telemetry.model import JEPAConfig, TelemetryJEPA, jepa_loss
+from jepa_telemetry.model import JEPAConfig, TelemetryJEPA, fit_latent_mahalanobis, jepa_loss
 
 NAN = float("nan")
 
@@ -216,6 +216,7 @@ def train_jepa(
     num_train: int = 4096,
     num_calib: int = 1024,
     num_eval: int = 1024,
+    scoring: str = "pred",
 ) -> Tuple[TelemetryJEPA, Dict[str, float]]:
     device = torch.device(
         "cuda" if (device_str == "auto" and torch.cuda.is_available()) else
@@ -242,11 +243,59 @@ def train_jepa(
 
     _fit(model, train_ds, device, cfg, epochs, batch_size, lr)
 
-    calib_scores, _ = score_loader(model, DataLoader(calib_ds, batch_size=batch_size), device)
-    threshold = calibrate_threshold(calib_scores, threshold_quantile)
-    metrics = evaluate_detector(
-        model, DataLoader(eval_ds, batch_size=batch_size), device, threshold=threshold
-    )
+    maha = None
+    if scoring == "maha":
+        model.eval()
+        with torch.no_grad():
+            tr_lat = torch.cat([
+                model.encode_target_latents(x.to(device))
+                for x, _ in DataLoader(train_ds, batch_size=batch_size)
+            ])
+        maha = fit_latent_mahalanobis(tr_lat)
+        with torch.no_grad():
+            calib_scores = torch.cat([
+                maha.score(model.encode_target_latents(x.to(device)), reduce="max").cpu()
+                for x, _ in DataLoader(calib_ds, batch_size=batch_size)
+            ]).numpy()
+        threshold = calibrate_threshold(calib_scores, threshold_quantile)
+        metrics = evaluate_detector(
+            model, DataLoader(eval_ds, batch_size=batch_size), device, threshold=threshold
+        )
+        # Re-score eval_ds with maha for accurate threshold & metrics
+        eval_scores_list, eval_labels_list = [], []
+        with torch.no_grad():
+            for x, y in DataLoader(eval_ds, batch_size=batch_size):
+                eval_scores_list.append(
+                    maha.score(model.encode_target_latents(x.to(device)), reduce="max").cpu()
+                )
+                eval_labels_list.append(y)
+        eval_s = torch.cat(eval_scores_list).numpy()
+        eval_y = torch.cat(eval_labels_list).numpy()
+        preds = eval_s > threshold
+        tp = float(np.sum(preds & (eval_y == 1)))
+        fp = float(np.sum(preds & (eval_y == 0)))
+        fn = float(np.sum((~preds) & (eval_y == 1)))
+        prec = tp / max(tp + fp, 1.0)
+        rec = tp / max(tp + fn, 1.0)
+        norm = eval_s[eval_y == 0]
+        anom = eval_s[eval_y == 1]
+        metrics.update({
+            "roc_auc": compute_roc_auc(eval_s, eval_y),
+            "pr_auc": compute_average_precision(eval_s, eval_y),
+            "f1": 2 * prec * rec / max(prec + rec, 1e-8),
+            "fpr": float(np.mean(preds[eval_y == 0])) if len(norm) else float("nan"),
+            "normal_mean": float(norm.mean()) if len(norm) else float("nan"),
+            "anom_mean": float(anom.mean()) if len(anom) else float("nan"),
+            "threshold": threshold,
+        })
+    elif scoring == "pred":
+        calib_scores, _ = score_loader(model, DataLoader(calib_ds, batch_size=batch_size), device)
+        threshold = calibrate_threshold(calib_scores, threshold_quantile)
+        metrics = evaluate_detector(
+            model, DataLoader(eval_ds, batch_size=batch_size), device, threshold=threshold
+        )
+    else:
+        raise ValueError(f"Unsupported scoring={scoring!r}; expected 'pred' or 'maha'")
     metrics.update(baseline_auc(train_ds, eval_ds))
     print(
         "baselines (roc_auc) | "
@@ -259,7 +308,9 @@ def train_jepa(
     )
 
     if export_path is not None:
-        out = export_jepa_binary(model, export_path, threshold=metrics["threshold"])
+        out = export_jepa_binary(
+            model, export_path, threshold=metrics["threshold"], mahalanobis=maha
+        )
         print(f"exported binary weights -> {out} ({out.stat().st_size} bytes)")
 
     return model, metrics
@@ -275,6 +326,7 @@ def main() -> None:
     parser.add_argument("--threshold-quantile", type=float, default=0.95)
     parser.add_argument("--data", type=str, default=None, help="Optional real .jsonl or .csv telemetry file")
     parser.add_argument("--export", type=str, default="artifacts/telemetry.jepa")
+    parser.add_argument("--scoring", choices=["pred", "maha"], default="pred")
     args = parser.parse_args()
     train_jepa(
         epochs=args.epochs,
@@ -285,6 +337,7 @@ def main() -> None:
         export_path=args.export,
         seed=args.seed,
         threshold_quantile=args.threshold_quantile,
+        scoring=args.scoring,
     )
 
 
