@@ -34,7 +34,20 @@ jobs:
           make asan
           JEPA_RUNTIME_BIN=$PWD/c_runtime/jepa_runtime_asan python -m pytest -q
 
+      - name: Re-run the daemon tests under ThreadSanitizer
+        run: |
+          make tsan
+          JEPA_RUNTIME_BIN=$PWD/c_runtime/jepa_runtime_tsan TSAN_OPTIONS="halt_on_error=1 exitcode=66" \
+            python -m pytest -q -k "daemon or overload or metrics or ready or sigint or bearer or slow or garbage"
+
       - name: Smoke test training and C11 runtime benchmark
         run: |
           python -m jepa_telemetry.train --epochs 1 --device cpu --export artifacts/ci.jepa
           ./c_runtime/jepa_runtime --model artifacts/ci.jepa --iters 10
+
+      - name: 20 s stress run against the daemon
+        run: |
+          ./c_runtime/jepa_runtime --model artifacts/ci.jepa --serve 127.0.0.1:18080 --workers 2 &
+          DPID=$!; sleep 1
+          python -m jepa_telemetry.loadgen --url http://127.0.0.1:18080 --concurrency 128 --duration 20 --max-p99-ms 1500
+          kill -TERM $DPID; wait $DPID

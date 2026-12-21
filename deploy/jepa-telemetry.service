@@ -1,0 +1,45 @@
+# /etc/systemd/system/jepa-telemetry.service
+# Example unit; adjust paths. Not tested on a production host.
+[Unit]
+Description=jepa-telemetry anomaly scoring daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jepa
+Group=jepa
+# Token: one line, >= 16 characters, mode 0600, owned by root or jepa.
+ExecStart=/usr/local/bin/jepa_runtime \
+    --model /var/lib/jepa/telemetry.jepa \
+    --serve 127.0.0.1:8080 \
+    --token-file /etc/jepa/token \
+    --drain-delay-ms 3000
+# SIGTERM -> readiness flips to 503 for 3 s, in-flight requests finish, then exit 0.
+KillSignal=SIGTERM
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=1
+LimitNOFILE=65536
+MemoryMax=512M
+TasksMax=256
+
+# Sandboxing
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+ReadOnlyPaths=/var/lib/jepa /etc/jepa
+
+[Install]
+WantedBy=multi-user.target

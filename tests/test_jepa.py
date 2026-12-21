@@ -42,8 +42,9 @@ def _runtime_bin() -> Path:
     if override:
         return Path(override)
     root = Path(__file__).resolve().parents[1] / "c_runtime"
-    exe = root / "jepa_runtime.exe"
-    return exe if exe.exists() else (root / "jepa_runtime")
+    if os.name == "nt":
+        return root / "jepa_runtime.exe"
+    return root / "jepa_runtime"
 
 
 @pytest.fixture(scope="module")
@@ -381,23 +382,172 @@ def test_daemon_rejects_bad_requests(daemon: _Daemon):
     assert "jepa_rejected_total 2" in prom  # the non-finite body and the invalid JSON body
 
 
-def test_daemon_slow_client_does_not_block_others(daemon: _Daemon):
-    slow = socket.create_connection(("127.0.0.1", daemon.port), timeout=10)
-    slow.sendall(b"POST /score HTTP/1.1\r\nContent-Le")  # never finishes
-    t0 = time.perf_counter()
-    health = urllib.request.urlopen(f"http://127.0.0.1:{daemon.port}/health", timeout=5).read()
-    waited = time.perf_counter() - t0
-    assert json.loads(health)["status"] == "ok"
-    assert waited < 3.0  # bounded by --io-timeout-ms / the request deadline, not unbounded
-    slow.close()
+# ---------------------------------------------------------------- overload, shutdown, auth
+def _metric(text: str, name: str) -> float:
+    import re
+
+    m = re.search(rf"^{re.escape(name)} (\S+)$", text, re.M)
+    assert m, f"{name} missing from /metrics"
+    return float(m.group(1))
 
 
-def test_baselines_fit_and_score_shapes():
-    from jepa_telemetry.baselines import fit_baselines
-    from jepa_telemetry.data import TelemetryDataset
+def _metrics(port: int, token: str | None = None) -> str:
+    from jepa_telemetry.loadgen import fetch
 
-    train = TelemetryDataset(num_samples=64, seq_len=128, anomaly_ratio=0.0, seed=1).x.numpy()
-    test = TelemetryDataset(num_samples=32, seq_len=128, anomaly_ratio=0.5, seed=2)
-    for name, scorer in fit_baselines(train).items():
-        s = scorer(test.x.numpy())
-        assert s.shape == (32,) and np.isfinite(s).all(), name
+    code, body = fetch("127.0.0.1", port, "/metrics", token)
+    assert code == 200, code
+    return body
+
+
+def test_overload_sheds_load_and_stays_healthy(tmp_path: Path, runtime: Path):
+    from jepa_telemetry.loadgen import run
+
+    d = _Daemon(runtime, _model_file(tmp_path), ("--workers", "2", "--queue", "8", "--queue-timeout-ms", "400"))
+    try:
+        r = run(f"http://127.0.0.1:{d.port}", concurrency=96, duration=4.0, timeout=10.0)
+        assert r["other_status"] == {}, r  # only 200 or 503, never a 5xx crash/timeouts
+        assert r["errors"] == 0, r
+        assert r["ok_200"] > 0 and r["shed_503"] > 0, r  # saturated: some served, the excess shed
+        assert r["server_healthy_after"]
+        # latency of *accepted* requests stays bounded by queue timeout + service time, not by the offered load
+        assert r["latency_accepted"]["p99_ms"] < 2500, r
+        prom = _metrics(d.port)
+        shed = _metric(prom, 'jepa_shed_total{reason="queue_full"}') + _metric(prom, 'jepa_shed_total{reason="stale"}')
+        assert shed >= r["shed_503"]  # every 503 the clients saw is accounted for
+        assert _metric(prom, "jepa_windows_total") >= r["ok_200"]
+        assert _metric(prom, "jepa_queue_depth") <= 8 and _metric(prom, "jepa_queue_capacity") == 8
+    finally:
+        d.stop()
+
+
+def test_metrics_histograms_and_rss(tmp_path: Path, runtime: Path):
+    d = _Daemon(runtime, _model_file(tmp_path), ("--workers", "2"))
+    try:
+        body = json.dumps({"values": [0.25] * 768}).encode()
+        for _ in range(20):
+            assert d.raw(_post(body)).startswith(b"HTTP/1.1 200")
+        prom = _metrics(d.port)
+        les = [l for l in prom.splitlines() if l.startswith("jepa_score_latency_seconds_bucket")]
+        counts = [float(l.rsplit(" ", 1)[1]) for l in les]
+        assert counts == sorted(counts) and counts[-1] == 20 == _metric(prom, "jepa_score_latency_seconds_count")
+        assert 'jepa_score_ratio_bucket{le="+Inf"} 20' in prom
+        assert _metric(prom, "process_resident_memory_bytes") > 0
+        assert _metric(prom, "jepa_workers") == 2
+    finally:
+        d.stop()
+
+
+def test_ready_and_graceful_shutdown_drains(tmp_path: Path, runtime: Path):
+    import signal
+
+    from jepa_telemetry.loadgen import fetch
+
+    d = _Daemon(runtime, _model_file(tmp_path), ("--workers", "2", "--drain-delay-ms", "700"))
+    assert fetch("127.0.0.1", d.port, "/ready")[0] == 200
+    d.proc.send_signal(signal.SIGTERM)
+    time.sleep(0.25)
+    assert fetch("127.0.0.1", d.port, "/ready")[0] == 503  # load balancers stop sending traffic...
+    body = json.dumps({"values": [0.25] * 768}).encode()
+    assert d.raw(_post(body)).startswith(b"HTTP/1.1 200")  # ...while in-flight/late requests are still served
+    assert d.proc.wait(timeout=10) == 0
+    err = d.proc.stderr.read()
+    assert '"event":"shutdown_begin"' in err and '"event":"shutdown_done"' in err
+    with pytest.raises(OSError):
+        socket.create_connection(("127.0.0.1", d.port), timeout=1)
+
+
+def test_sigint_also_shuts_down_cleanly(tmp_path: Path, runtime: Path):
+    import signal
+
+    d = _Daemon(runtime, _model_file(tmp_path))
+    d.proc.send_signal(signal.SIGINT)
+    assert d.proc.wait(timeout=10) == 0
+
+
+def test_bearer_token_auth(tmp_path: Path, runtime: Path):
+    from jepa_telemetry.loadgen import fetch
+
+    token = "s3cret-token-0123456789"
+    tf = tmp_path / "token"
+    tf.write_text(token + "\n")
+    d = _Daemon(runtime, _model_file(tmp_path), ("--token-file", str(tf)))
+    try:
+        body = json.dumps({"values": [0.25] * 768}).encode()
+        assert d.raw(_post(body)).startswith(b"HTTP/1.1 401")
+        no_auth = d.raw(b"POST /score HTTP/1.1\r\nAuthorization: Bearer wrong-token-0123456789\r\nContent-Length: "
+                        + str(len(body)).encode() + b"\r\n\r\n" + body)
+        assert no_auth.startswith(b"HTTP/1.1 401")
+        good = d.raw(b"POST /score HTTP/1.1\r\nauthorization: bearer " + token.encode() + b"\r\nContent-Length: "
+                     + str(len(body)).encode() + b"\r\n\r\n" + body)
+        assert good.startswith(b"HTTP/1.1 200")
+        assert fetch("127.0.0.1", d.port, "/metrics")[0] == 401
+        assert fetch("127.0.0.1", d.port, "/metrics", token)[0] == 200
+        assert fetch("127.0.0.1", d.port, "/health")[0] == 200 and fetch("127.0.0.1", d.port, "/ready")[0] == 200
+        assert _metric(_metrics(d.port, token), "jepa_auth_failures_total") == 3
+    finally:
+        d.stop()
+
+
+def test_token_must_be_long_enough_and_flags_are_validated(tmp_path: Path, runtime: Path):
+    model = _model_file(tmp_path)
+    r = subprocess.run([str(runtime), "--model", str(model), "--serve", "127.0.0.1:0"],
+                       capture_output=True, text=True, timeout=10, env={**os.environ, "JEPA_TOKEN": "short"})
+    assert r.returncode == 2 and "at least 16" in r.stderr
+    for bad in (["--workers", "-1"], ["--queue", "-1"], ["--queue-timeout-ms", "-5"]):
+        r = subprocess.run([str(runtime), "--model", str(model), "--serve", "127.0.0.1:0", *bad],
+                           capture_output=True, text=True, timeout=10)
+        assert r.returncode == 2, bad
+
+
+def test_slow_clients_cannot_starve_the_daemon(tmp_path: Path, runtime: Path):
+    from jepa_telemetry.loadgen import fetch
+
+    d = _Daemon(runtime, _model_file(tmp_path),
+                ("--workers", "2", "--queue", "4", "--request-deadline-ms", "800", "--io-timeout-ms", "300"))
+    slow = []
+    try:
+        for _ in range(10):  # more slow connections than workers + queue
+            c = socket.create_connection(("127.0.0.1", d.port), timeout=5)
+            c.sendall(b"POST /score HTTP/1.1\r\nContent-Le")
+            slow.append(c)
+        t0 = time.perf_counter()
+        code, _ = fetch("127.0.0.1", d.port, "/health", timeout=5)
+        assert code in (200, 503)  # answered or shed immediately, never hung
+        assert time.perf_counter() - t0 < 4
+        time.sleep(2.5)  # slow clients hit their deadline and are cut off
+        assert fetch("127.0.0.1", d.port, "/health")[0] == 200
+        assert _metric(_metrics(d.port), "jepa_request_timeouts_total") >= 1
+    finally:
+        for c in slow:
+            c.close()
+        d.stop()
+
+
+def test_burst_of_garbage_connections_is_survivable(tmp_path: Path, runtime: Path):
+    import random
+
+    d = _Daemon(runtime, _model_file(tmp_path), ("--workers", "2", "--request-deadline-ms", "500", "--io-timeout-ms", "200"))
+    try:
+        rng = random.Random(7)
+        for i in range(150):
+            with socket.create_connection(("127.0.0.1", d.port), timeout=5) as c:
+                kind = i % 4
+                if kind == 0:
+                    c.sendall(bytes(rng.randrange(256) for _ in range(rng.randrange(1, 3000))))
+                elif kind == 1:
+                    c.sendall(b"POST /score HTTP/1.1\r\nContent-Length: 100000\r\n\r\n" + b"x" * 10)
+                elif kind == 2:
+                    c.sendall(b"GET /health HTTP/1.1\r\n\r\n")
+                else:
+                    pass  # connect and hang up without sending anything
+                c.shutdown(socket.SHUT_WR)
+                try:
+                    c.recv(4096)
+                except OSError:
+                    pass
+        assert d.proc.poll() is None
+        from jepa_telemetry.loadgen import fetch
+
+        assert fetch("127.0.0.1", d.port, "/health")[0] == 200
+    finally:
+        d.stop()

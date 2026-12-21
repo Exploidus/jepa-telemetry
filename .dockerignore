@@ -1,0 +1,6 @@
+artifacts
+.git
+__pycache__
+*.pyc
+c_runtime/jepa_runtime
+c_runtime/jepa_runtime_*

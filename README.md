@@ -14,6 +14,9 @@ What has been done:
 
 - Tested on Linux (WSL2 and Ubuntu CI); the test-suite also runs against an ASan + UBSan build of the C runtime.
 - C11 scores match PyTorch to 1e-4 on exported (random-init and trained) models.
+- The daemon is multi-threaded with a bounded queue, load shedding (`503` + `Retry-After`), request
+  deadlines, optional bearer-token auth, graceful `SIGTERM` draining, `/ready` and Prometheus metrics; its tests
+  also run under ThreadSanitizer.
 - The `.jepa` loader, JSONL parser, HTTP parser and header scanner are fuzzed with libFuzzer
   (`make fuzz`); the loader rejects any file whose size does not match its header.
 
@@ -21,8 +24,9 @@ What has **not** been done:
 
 - No evaluation on real production telemetry or a public benchmark (e.g. SMD, SMAP/MSL). All
   detection numbers below are on the built-in synthetic generator.
-- No load/soak testing. The daemon is single-threaded, has no authentication or TLS, and is meant
-  for loopback or a reverse proxy (see [SECURITY.md](SECURITY.md)).
+- Load behaviour has only been measured on a 1-vCPU sandbox with the load generator on the same core
+  (stress up to 512 concurrent clients, a 135 s soak; see [docs/OPERATIONS.md](docs/OPERATIONS.md)). No
+  multi-core scaling numbers, no multi-day soak, no TLS (put it behind a reverse proxy), one shared bearer token.
 - No comparison against published anomaly-detection models (e.g. TranAD, Anomaly Transformer).
 - Not validated on Windows/macOS beyond compilation guards.
 
@@ -33,7 +37,9 @@ pip install -e ".[dev]"
 make test          # builds the C runtime, runs pytest
 make asan          # ASan+UBSan build; run the suite against it:
 JEPA_RUNTIME_BIN=$PWD/c_runtime/jepa_runtime_asan python -m pytest -q
+make tsan          # ThreadSanitizer build of the multi-threaded daemon (same pytest invocation)
 make fuzz          # 30 s libFuzzer run (needs clang with compiler-rt)
+make loadtest      # 30 s stress run against a local daemon
 ```
 
 ## Usage
@@ -67,9 +73,13 @@ values are rejected, not scored:
 ./c_runtime/jepa_runtime --model artifacts/telemetry.jepa --score-jsonl telemetry.jsonl
 ```
 
-Endpoints in `--serve` mode: `GET /health`, `GET /metrics` (Prometheus, includes `jepa_rejected_total`),
-`POST /score`. Responses: `400` malformed/non-finite input, `413` body too large, `422` non-finite score,
-`408` slow client, `501` chunked bodies. Options: `--io-timeout-ms` (default 2000).
+Endpoints in `--serve` mode: `GET /health`, `GET /ready`, `GET /metrics` (Prometheus), `POST /score`.
+Responses: `400` malformed/non-finite input, `401` bad token, `408` slow client, `413` body too large,
+`422` non-finite score, `501` chunked bodies, `503` overloaded or draining (retry with backoff). Flags,
+capacity numbers, alerts and the rollout procedure are in [docs/OPERATIONS.md](docs/OPERATIONS.md);
+deployment examples (systemd unit, Dockerfile) are in [`deploy/`](deploy/).
+
+Stress-test a running daemon: `python -m jepa_telemetry.loadgen --url http://127.0.0.1:8080 --concurrency 64 --duration 30`.
 
 ## Evaluation protocol
 
@@ -108,4 +118,12 @@ Single-thread, batch 1, one-window scoring on Windows 10 (6-thread AMD64 + NVIDI
 | PyTorch CUDA (batch 1) | 1871.0 µs | 1842.9 µs | 2133.2 µs | 534.5 windows/s |
 | PyTorch CUDA (batch 64) | 2361.0 µs | 2173.2 µs | 3597.9 µs | 27,107.7 windows/s |
 
-In WSL2 (`Linux 6.18.40.1-WSL2`), 8 concurrent threads firing 200 `POST /score` requests against the C11 HTTP daemon completed 200/200 in 0.27 s (747.8 req/s). On 1-vCPU hosts without SIMD headroom, PyTorch MKL (1583 µs) can match or beat the scalar C11 loop (1621 µs); its main value is a small dependency-free binary. Reproduce on your hardware with `make bench`.
+In WSL2 (`Linux 6.18.40.1-WSL2`, `--workers 2 --queue 64`, 5s per run via `jepa_telemetry.loadgen`):
+
+| Concurrency | 200 OK | 503 Shed | Errors | Throughput | Accepted p99 | RSS |
+|---|---|---|---|---|---|---|
+| 16 clients | 4363 | 0 | 0 | 869.6 req/s | 25.1 ms | 8.14 MB |
+| 64 clients | 4354 | 0 | 0 | 858.6 req/s | 103.3 ms | 8.14 MB |
+| 256 clients | 2923 | 7466 | 0 | 571.1 req/s | 265.3 ms | 8.14 MB |
+
+On 1-vCPU hosts without SIMD headroom, PyTorch MKL (1583 µs) can match or beat the scalar C11 loop (1621 µs); its main value is a small dependency-free binary. Reproduce on your hardware with `make bench`.
