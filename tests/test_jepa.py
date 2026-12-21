@@ -570,3 +570,19 @@ def test_smd_windowing_labels_trailing_horizon_only():
     assert windows.shape == (3, 128, 4)
     assert win_labels.tolist() == [0.0, 1.0, 1.0]
 
+
+def test_latent_mahalanobis_scores_outliers_higher():
+    from jepa_telemetry.model import JEPAConfig, TelemetryJEPA, fit_latent_mahalanobis
+
+    torch.manual_seed(0)
+    cfg = JEPAConfig(seq_len=128, patch_size=8, num_channels=4)
+    model = TelemetryJEPA(cfg).eval()
+    normal = torch.randn(32, 128, 4) * 0.2
+    outlier = torch.randn(8, 128, 4) * 0.2 + 3.0
+
+    maha = fit_latent_mahalanobis(model.encode_target_latents(normal))
+    s_norm = maha.score(model.encode_target_latents(normal[:8]), reduce="max")
+    s_out = maha.score(model.encode_target_latents(outlier), reduce="max")
+    assert torch.isfinite(s_norm).all() and torch.isfinite(s_out).all()
+    assert float(s_out.mean()) > float(s_norm.mean())
+

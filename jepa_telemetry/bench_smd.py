@@ -21,7 +21,12 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from jepa_telemetry.baselines import fit_baselines
 from jepa_telemetry.data import sample_jepa_masks
-from jepa_telemetry.model import JEPAConfig, TelemetryJEPA, jepa_loss
+from jepa_telemetry.model import (
+    JEPAConfig,
+    TelemetryJEPA,
+    fit_latent_mahalanobis,
+    jepa_loss,
+)
 from jepa_telemetry.train import (
     compute_average_precision,
     compute_roc_auc,
@@ -124,9 +129,18 @@ def benchmark_smd_machine(
 
     model.eval()
     with torch.no_grad():
+        tr_latents = torch.cat([
+            model.encode_target_latents(xb.to(device))
+            for (xb,) in DataLoader(TensorDataset(torch.from_numpy(x_tr)), batch_size=batch_size)
+        ])
+        maha = fit_latent_mahalanobis(tr_latents)
         cal_scores = model.score_anomaly(torch.from_numpy(x_cal).to(device)).cpu().numpy()
         jepa_scores = torch.cat([
             model.score_anomaly(xb.to(device)).cpu()
+            for (xb,) in DataLoader(TensorDataset(torch.from_numpy(x_te)), batch_size=batch_size)
+        ]).numpy()
+        maha_scores = torch.cat([
+            maha.score(model.encode_target_latents(xb.to(device)), reduce="max").cpu()
             for (xb,) in DataLoader(TensorDataset(torch.from_numpy(x_te)), batch_size=batch_size)
         ]).numpy()
 
@@ -141,6 +155,8 @@ def benchmark_smd_machine(
     out: Dict[str, float] = {
         "jepa_roc_auc": compute_roc_auc(jepa_scores, y_te),
         "jepa_pr_auc": compute_average_precision(jepa_scores, y_te),
+        "jepa_maha_roc_auc": compute_roc_auc(maha_scores, y_te),
+        "jepa_maha_pr_auc": compute_average_precision(maha_scores, y_te),
         "jepa_f1": 2 * prec * rec / max(prec + rec, 1e-8),
         "pos_rate": float(y_te.mean()),
     }
@@ -164,15 +180,18 @@ def run_smd_suite(
         rows.append(res)
         print(
             f"{m:12s} | pos={res['pos_rate']:.3f} | "
-            f"JEPA ROC={res['jepa_roc_auc']:.4f} PR={res['jepa_pr_auc']:.4f} | "
+            f"JEPA-pred ROC={res['jepa_roc_auc']:.4f} PR={res['jepa_pr_auc']:.4f} | "
+            f"JEPA-maha ROC={res['jepa_maha_roc_auc']:.4f} PR={res['jepa_maha_pr_auc']:.4f} | "
             f"zscore ROC={res['zscore_roc_auc']:.4f} PR={res['zscore_pr_auc']:.4f} | "
             f"VAR1 ROC={res['var1_residual_roc_auc']:.4f} PR={res['var1_residual_pr_auc']:.4f}"
         )
     if len(rows) > 1:
         print(
             "MEAN         |           | "
-            f"JEPA ROC={np.mean([r['jepa_roc_auc'] for r in rows]):.4f} "
+            f"JEPA-pred ROC={np.mean([r['jepa_roc_auc'] for r in rows]):.4f} "
             f"PR={np.mean([r['jepa_pr_auc'] for r in rows]):.4f} | "
+            f"JEPA-maha ROC={np.mean([r['jepa_maha_roc_auc'] for r in rows]):.4f} "
+            f"PR={np.mean([r['jepa_maha_pr_auc'] for r in rows]):.4f} | "
             f"zscore ROC={np.mean([r['zscore_roc_auc'] for r in rows]):.4f} "
             f"PR={np.mean([r['zscore_pr_auc'] for r in rows]):.4f} | "
             f"VAR1 ROC={np.mean([r['var1_residual_roc_auc'] for r in rows]):.4f} "

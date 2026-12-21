@@ -186,6 +186,14 @@ class TelemetryJEPA(nn.Module):
         pred, tgt, _ = self.forward(x, context_idx, target_idx)
         return F.smooth_l1_loss(pred, tgt, reduction="none").mean(dim=(1, 2))
 
+    @torch.no_grad()
+    def encode_target_latents(self, x: torch.Tensor, horizon_patches: int = 4) -> torch.Tensor:
+        """Return target-encoder latents (B, horizon_patches, d_model) on trailing patches."""
+        if not 1 <= horizon_patches <= self.cfg.num_patches:
+            raise ValueError("horizon_patches must be in [1, num_patches]")
+        tgt_all = self.target_encoder(self.target_tokenizer(x) + self.target_pos_embed)
+        return tgt_all[:, -horizon_patches:, :]
+
 
 def _variance_loss(z: torch.Tensor, gamma: float = 1.0, eps: float = 1e-4) -> torch.Tensor:
     std = torch.sqrt(z.var(dim=0, unbiased=False) + eps)
@@ -223,3 +231,38 @@ def jepa_loss(
         "cov": float(cov_loss.detach()),
     }
     return total, metrics
+
+
+@dataclass
+class LatentMahalanobis:
+    """Ridge-regularized Mahalanobis scorer over target-encoder patch latents."""
+
+    mean: torch.Tensor
+    inv_cov: torch.Tensor
+
+    @torch.no_grad()
+    def score(self, latents: torch.Tensor, reduce: str = "max") -> torch.Tensor:
+        """Score (B, H, D) latents by max or mean Mahalanobis distance across patches."""
+        diff = latents.to(dtype=torch.float64, device=self.mean.device) - self.mean
+        dist = torch.einsum("btd,de,bte->bt", diff, self.inv_cov, diff)
+        if reduce == "max":
+            return dist.max(dim=1).values.to(torch.float32)
+        if reduce == "mean":
+            return dist.mean(dim=1).to(torch.float32)
+        raise ValueError(f"Unsupported reduce={reduce!r}; expected 'max' or 'mean'")
+
+
+@torch.no_grad()
+def fit_latent_mahalanobis(
+    latents: torch.Tensor, ridge: float = 1e-2
+) -> LatentMahalanobis:
+    """Fit mean and regularized inverse covariance on normal training latents (N, H, D)."""
+    flat = latents.reshape(-1, latents.size(-1)).to(torch.float64)
+    if flat.size(0) < 2:
+        raise ValueError("Need at least 2 latent vectors to fit Mahalanobis covariance")
+    mean = flat.mean(dim=0)
+    centered = flat - mean
+    cov = (centered.T @ centered) / (flat.size(0) - 1)
+    cov = cov + ridge * torch.eye(cov.size(0), dtype=torch.float64, device=cov.device)
+    inv_cov = torch.linalg.inv(cov)
+    return LatentMahalanobis(mean=mean, inv_cov=inv_cov)
